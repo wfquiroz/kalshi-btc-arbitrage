@@ -1,0 +1,79 @@
+{
+  "series": "KXINXU",
+  "status": "ok",
+  "n_trades": 8,
+  "paths_available": 8,
+  "note": "intraday candlestick paths available",
+  "policies": [
+    {
+      "trades": 8,
+      "win_rate": 1.0,
+      "total_pnl": 413.5,
+      "avg_pnl": 51.6875,
+      "sharpe": 81.90285137907239,
+      "max_dd": 0.0,
+      "avg_hold_hours": 19.5,
+      "position_size": 100.0,
+      "early_exits": 0,
+      "paths_available": 8,
+      "series": "KXINXU",
+      "policy": "hold"
+    },
+    {
+      "trades": 8,
+      "win_rate": 1.0,
+      "total_pnl": 234.5,
+      "avg_pnl": 29.3125,
+      "sharpe": 17.193612395085513,
+      "max_dd": 0.0,
+      "avg_hold_hours": 3.125,
+      "position_size": 100.0,
+      "early_exits": 8,
+      "paths_available": 8,
+      "series": "KXINXU",
+      "policy": "ev"
+    },
+    {
+      "trades": 8,
+      "win_rate": 1.0,
+      "total_pnl": 359.5,
+      "avg_pnl": 44.9375,
+      "sharpe": 19.36207725275915,
+      "max_dd": 0.0,
+      "avg_hold_hours": 17.875,
+      "position_size": 100.0,
+      "early_exits": 1,
+      "paths_available": 8,
+      "series": "KXINXU",
+      "policy": "flip"
+    },
+    {
+      "trades": 8,
+      "win_rate": 1.0,
+      "total_pnl": 359.5,
+      "avg_pnl": 44.9375,
+      "sharpe": 19.36207725275915,
+      "max_dd": 0.0,
+      "avg_hold_hours": 17.875,
+      "position_size": 100.0,
+      "early_exits": 1,
+      "paths_available": 8,
+      "series": "KXINXU",
+      "policy": "profit_lock"
+    },
+    {
+      "trades": 8,
+      "win_rate": 1.0,
+      "total_pnl": 234.5,
+      "avg_pnl": 29.3125,
+      "sharpe": 17.193612395085513,
+      "max_dd": 0.0,
+      "avg_hold_hours": 3.125,
+      "position_size": 100.0,
+      "early_exits": 8,
+      "paths_available": 8,
+      "series": "KXINXU",
+      "policy": "combined"
+    }
+  ]
+}

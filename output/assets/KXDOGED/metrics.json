@@ -1,0 +1,27 @@
+{
+  "series": "KXDOGED",
+  "name": "Dogecoin",
+  "yahoo": "DOGE-USD",
+  "sample_size": 242,
+  "train_size": 193,
+  "test_size": 49,
+  "auc_lr": 0.5928030303030303,
+  "auc_rf": 0.7840909090909092,
+  "auc_xgb": 0.7178030303030304,
+  "auc": 0.7178030303030304,
+  "trades": 12,
+  "win_rate": 0.9166666666666666,
+  "total_pnl": 469.0,
+  "sharpe": 11.098438391034808,
+  "max_dd": 0.0,
+  "source": "kalshi_api",
+  "horizon": "daily",
+  "n_features": 23,
+  "status": "ok",
+  "notes": [
+    "source=kalshi_api",
+    "horizon=daily",
+    "Local Parquet dump not used; public Kalshi API fallback"
+  ],
+  "thin_sample": true
+}

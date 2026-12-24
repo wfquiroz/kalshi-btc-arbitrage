@@ -1,6 +1,6 @@
 # Kalshi BTC Arbitrage
 
-**Finding mispriced Kalshi Bitcoin contracts with Black-Scholes and machine learning.**
+**Finding mispriced Kalshi contracts with Black-Scholes and machine learning. BTC is the default baseline; ETH, DOGE, XRP, S&P 500, Nasdaq-100, EUR/USD, and USD/JPY each get a separate model.**
 
 Kalshi lists daily binary contracts on Bitcoin's price ("Will BTC be above $X at the close?"). This project prices each contract with a Black-Scholes binary-option model, measures the gap between that fair probability and the market's traded price, and trains classifiers to predict which gaps actually resolve profitably. A backtest engine and a Streamlit dashboard sit on top.
 
@@ -41,8 +41,12 @@ Costs are modeled at 0.5¢ per side (1¢ round trip). The strategy is deliberate
 
 ```bash
 pip install -r requirements.txt
-streamlit run app.py          # uses the trained artifacts in output/
+python main.py                # all assets; BTC artifacts also copied to output/
+python main.py --asset KXBTCD
+streamlit run app.py          # asset selector, BTC default
 ```
+
+If `KALSHI_DATA_DIR` or `~/Desktop/prediction-market-analysis/data/kalshi` is present, the loader uses DuckDB over Parquet. Otherwise it falls back to Kalshi public settled and historical markets plus Yahoo hourly prices.
 
 ## Retraining
 

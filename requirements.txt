@@ -8,3 +8,5 @@ joblib
 scipy
 Pillow
 requests
+duckdb
+matplotlib

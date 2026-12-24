@@ -1,0 +1,10 @@
+{
+  "series": "KXEURUSDH",
+  "name": "EUR/USD",
+  "yahoo": "EURUSD=X",
+  "sample_size": 0,
+  "status": "failed",
+  "notes": [
+    "No settled markets after filters"
+  ]
+}

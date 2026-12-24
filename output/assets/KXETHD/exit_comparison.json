@@ -1,0 +1,79 @@
+{
+  "series": "KXETHD",
+  "status": "ok",
+  "n_trades": 18,
+  "paths_available": 18,
+  "note": "intraday candlestick paths available",
+  "policies": [
+    {
+      "trades": 18,
+      "win_rate": 0.9444444444444444,
+      "total_pnl": 754.5,
+      "avg_pnl": 41.916666666666664,
+      "sharpe": 12.888897661032757,
+      "max_dd": -51.0,
+      "avg_hold_hours": 25.0,
+      "position_size": 100.0,
+      "early_exits": 0,
+      "paths_available": 18,
+      "series": "KXETHD",
+      "policy": "hold"
+    },
+    {
+      "trades": 18,
+      "win_rate": 1.0,
+      "total_pnl": 709.5,
+      "avg_pnl": 39.416666666666664,
+      "sharpe": 29.964948848580757,
+      "max_dd": 0.0,
+      "avg_hold_hours": 2.0555555555555554,
+      "position_size": 100.0,
+      "early_exits": 18,
+      "paths_available": 18,
+      "series": "KXETHD",
+      "policy": "ev"
+    },
+    {
+      "trades": 18,
+      "win_rate": 1.0,
+      "total_pnl": 809.5,
+      "avg_pnl": 44.97222222222222,
+      "sharpe": 32.7029265253761,
+      "max_dd": 0.0,
+      "avg_hold_hours": 23.77777777777778,
+      "position_size": 100.0,
+      "early_exits": 3,
+      "paths_available": 18,
+      "series": "KXETHD",
+      "policy": "flip"
+    },
+    {
+      "trades": 18,
+      "win_rate": 1.0,
+      "total_pnl": 800.5,
+      "avg_pnl": 44.47222222222222,
+      "sharpe": 32.30071600560107,
+      "max_dd": 0.0,
+      "avg_hold_hours": 23.666666666666668,
+      "position_size": 100.0,
+      "early_exits": 4,
+      "paths_available": 18,
+      "series": "KXETHD",
+      "policy": "profit_lock"
+    },
+    {
+      "trades": 18,
+      "win_rate": 1.0,
+      "total_pnl": 709.5,
+      "avg_pnl": 39.416666666666664,
+      "sharpe": 29.964948848580757,
+      "max_dd": 0.0,
+      "avg_hold_hours": 2.0555555555555554,
+      "position_size": 100.0,
+      "early_exits": 18,
+      "paths_available": 18,
+      "series": "KXETHD",
+      "policy": "combined"
+    }
+  ]
+}

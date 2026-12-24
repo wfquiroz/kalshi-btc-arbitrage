@@ -113,10 +113,11 @@ def train_gap_regression(X_train, y_train_reg, X_test, y_test_reg, feature_cols)
 
 
 def plot_model_results(y_test, probs_lr, probs_rf, probs_xgb,
-                       auc_lr, auc_rf, auc_xgb, imp_xgb, feature_cols):
+                       auc_lr, auc_rf, auc_xgb, imp_xgb, feature_cols,
+                       output_dir=None, title="BTC Kalshi — Model Results"):
 
     fig, axes = plt.subplots(1, 3, figsize=(16, 5), facecolor=BG)
-    fig.suptitle("BTC Kalshi — Model Results", color=TEXT, fontsize=13, fontweight="bold")
+    fig.suptitle(title, color=TEXT, fontsize=13, fontweight="bold")
 
     def style(ax):
         ax.set_facecolor(PANEL)
@@ -163,7 +164,7 @@ def plot_model_results(y_test, probs_lr, probs_rf, probs_xgb,
                 f"{auc:.3f}", ha="center", va="bottom", color=TEXT, fontsize=9, fontweight="bold")
 
     plt.tight_layout()
-    out_path = os.path.join(OUTPUT_DIR, "model_results.png")
+    out_path = os.path.join(output_dir or OUTPUT_DIR, "model_results.png")
     plt.savefig(out_path, dpi=180, bbox_inches="tight", facecolor=BG)
     print(f"Saved: {out_path}")
     return fig

@@ -1,82 +1,252 @@
-import sys, os
+import argparse
+import json
+import os
+import shutil
+import sys
+
+import joblib
+import pandas as pd
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
 
-from data_loader import load_btc_dataset, load_btc_hourly_prices
-from features    import build_features, get_X_y
-from models      import (train_test_split_temporal,
-                          train_logistic, train_random_forest,
-                          train_xgboost, train_gap_regression,
-                          plot_model_results)
-from backtest    import run_backtest, plot_backtest
-import joblib
+from assets import ASSET_ORDER, DEFAULT_ASSET, get_asset
+from backtest import plot_backtest, run_backtest, summarize_trades
+from exit_backtest import compare_exits_for_asset
+from data_loader import load_dataset, load_hourly_prices, parquet_root
+from features import build_features, get_X_y
+from models import (
+    plot_model_results,
+    train_gap_regression,
+    train_logistic,
+    train_random_forest,
+    train_test_split_temporal,
+    train_xgboost,
+)
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+OUTPUT_DIR = os.path.join(ROOT, "output")
+
+
+def _asset_dir(series: str) -> str:
+    path = os.path.join(OUTPUT_DIR, "assets", series)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def run_asset(series: str, data_dir: str | None = None) -> dict:
+    asset = get_asset(series)
+    out_dir = _asset_dir(series)
+    notes = []
+    print(f"\n======== {series}  {asset['name']} ========")
+
+    markets = load_dataset(series, data_dir=data_dir)
+    if markets is None or markets.empty:
+        notes.append("No settled markets after filters")
+        metrics = {
+            "series": series, "name": asset["name"], "yahoo": asset["yahoo"],
+            "sample_size": 0, "status": "failed", "notes": notes,
+        }
+        with open(os.path.join(out_dir, "metrics.json"), "w") as fh:
+            json.dump(metrics, fh, indent=2)
+        return metrics
+
+    source = str(markets["source"].iloc[0]) if "source" in markets.columns else "unknown"
+    horizon = markets["horizon"].mode().iloc[0] if "horizon" in markets.columns else "unknown"
+    notes.append(f"source={source}")
+    notes.append(f"horizon={horizon}")
+    if source != "parquet":
+        notes.append("Local Parquet dump not used; public Kalshi API fallback")
+
+    start = str(markets["open_date"].min())
+    end = str(markets["open_date"].max())
+    try:
+        spot = load_hourly_prices(asset["yahoo"], start=start, end=end)
+    except Exception as exc:
+        notes.append(f"Yahoo pull failed: {exc}")
+        metrics = {
+            "series": series, "name": asset["name"], "yahoo": asset["yahoo"],
+            "sample_size": int(len(markets)), "status": "failed", "notes": notes,
+        }
+        with open(os.path.join(out_dir, "metrics.json"), "w") as fh:
+            json.dump(metrics, fh, indent=2)
+        return metrics
+
+    df, feature_cols = build_features(markets, spot)
+    if len(df) < 40:
+        notes.append(f"Thin feature sample: {len(df)} rows")
+    if len(df) < 20:
+        notes.append("Too few rows to train a temporal split")
+        metrics = {
+            "series": series, "name": asset["name"], "yahoo": asset["yahoo"],
+            "sample_size": int(len(df)), "status": "thin", "notes": notes,
+            "source": source, "horizon": horizon,
+        }
+        with open(os.path.join(out_dir, "metrics.json"), "w") as fh:
+            json.dump(metrics, fh, indent=2)
+        return metrics
+
+    X, y_clf, _ = get_X_y(df, feature_cols, "y_trade_profitable")
+    _, y_reg, _ = get_X_y(df, feature_cols, "y_convergence_pp")
+    X_train, X_test, y_train_clf, y_test_clf = train_test_split_temporal(X, y_clf)
+    _, _, y_train_reg, y_test_reg = train_test_split_temporal(X, y_reg)
+
+    if len(set(y_train_clf)) < 2 or len(set(y_test_clf)) < 2:
+        notes.append("Train or test split has a single class")
+
+    lr_model, lr_scaler, auc_lr, probs_lr = train_logistic(
+        X_train, y_train_clf, X_test, y_test_clf, feature_cols)
+    rf_model, auc_rf, probs_rf, imp_rf = train_random_forest(
+        X_train, y_train_clf, X_test, y_test_clf, feature_cols)
+    xgb_model, auc_xgb, probs_xgb, imp_xgb = train_xgboost(
+        X_train, y_train_clf, X_test, y_test_clf, feature_cols)
+    train_gap_regression(X_train, y_train_reg, X_test, y_test_reg, feature_cols)
+
+    if getattr(rf_model, "n_features_in_", None) != len(feature_cols):
+        raise RuntimeError(
+            f"{series} model expects {rf_model.n_features_in_} features, "
+            f"feature_cols has {len(feature_cols)}"
+        )
+
+    plot_model_results(
+        y_test_clf, probs_lr, probs_rf, probs_xgb,
+        auc_lr, auc_rf, auc_xgb, imp_xgb, feature_cols,
+        output_dir=out_dir,
+        title=f"{asset['name']} Kalshi — Model Results",
+    )
+
+    trades = run_backtest(
+        df=df,
+        model_probs=probs_xgb,
+        feature_cols=feature_cols,
+        threshold=0.55,
+        position_size=100.0,
+        transaction_cost=0.005,
+    )
+    stats = summarize_trades(trades, 100.0)
+    if trades is not None and not trades.empty:
+        plot_backtest(
+            trades,
+            output_dir=out_dir,
+            title=f"{asset['name']} Kalshi Strategy — Backtest Results",
+        )
+        trades.to_csv(os.path.join(out_dir, "trades_log.csv"), index=False)
+    else:
+        notes.append("Backtest produced no trades")
+
+    artifacts = {
+        "series": series,
+        "asset": asset,
+        "rf_model": rf_model,
+        "xgb_model": xgb_model,
+        "lr_model": lr_model,
+        "lr_scaler": lr_scaler,
+        "feature_cols": feature_cols,
+        "auc_rf": auc_rf,
+        "auc_xgb": auc_xgb,
+        "auc_lr": auc_lr,
+        "imp_rf": imp_rf,
+        "imp_xgb": imp_xgb,
+        "n_features": len(feature_cols),
+        "sample_size": int(len(df)),
+        "source": source,
+        "horizon": horizon,
+    }
+    joblib.dump(artifacts, os.path.join(out_dir, "model_artifacts.joblib"))
+
+    metrics = {
+        "series": series,
+        "name": asset["name"],
+        "yahoo": asset["yahoo"],
+        "sample_size": int(len(df)),
+        "train_size": int(len(X_train)),
+        "test_size": int(len(X_test)),
+        "auc_lr": float(auc_lr),
+        "auc_rf": float(auc_rf),
+        "auc_xgb": float(auc_xgb),
+        "auc": float(auc_xgb),
+        "trades": stats["trades"],
+        "win_rate": stats["win_rate"],
+        "total_pnl": stats["total_pnl"],
+        "sharpe": stats["sharpe"],
+        "max_dd": stats["max_dd"],
+        "source": source,
+        "horizon": horizon,
+        "n_features": len(feature_cols),
+        "status": "ok" if stats["trades"] else "no_trades",
+        "notes": notes,
+        "thin_sample": bool(len(df) < 200 or stats["trades"] < 20),
+    }
+    with open(os.path.join(out_dir, "metrics.json"), "w") as fh:
+        json.dump(metrics, fh, indent=2)
+
+    try:
+        exit_summary = compare_exits_for_asset(series, asset["yahoo"])
+        metrics["exit_note"] = exit_summary.get("note")
+        metrics["exit_paths"] = exit_summary.get("paths_available")
+        with open(os.path.join(out_dir, "metrics.json"), "w") as fh:
+            json.dump(metrics, fh, indent=2)
+    except Exception as exc:
+        notes.append(f"Exit comparison failed: {exc}")
+        metrics["notes"] = notes
+        with open(os.path.join(out_dir, "metrics.json"), "w") as fh:
+            json.dump(metrics, fh, indent=2)
+
+    if series == DEFAULT_ASSET:
+        for fname in ("model_artifacts.joblib", "trades_log.csv",
+                      "backtest_results.png", "model_results.png"):
+            src = os.path.join(out_dir, fname)
+            if os.path.exists(src):
+                shutil.copy2(src, os.path.join(OUTPUT_DIR, fname))
+
+    print(f"Saved {series} outputs to {out_dir}")
+    return metrics
+
+
+def write_comparison(rows: list[dict]) -> pd.DataFrame:
+    table = pd.DataFrame(rows)
+    cols = ["series", "name", "sample_size", "auc", "auc_rf", "auc_xgb",
+            "trades", "win_rate", "total_pnl", "sharpe", "max_dd",
+            "source", "horizon", "status", "thin_sample"]
+    for col in cols:
+        if col not in table.columns:
+            table[col] = pd.NA
+    table = table[cols]
+    table.to_csv(os.path.join(OUTPUT_DIR, "comparison.csv"), index=False)
+    with open(os.path.join(OUTPUT_DIR, "comparison.json"), "w") as fh:
+        json.dump(rows, fh, indent=2, default=str)
+    print("\nCross-asset comparison")
+    print(table.to_string(index=False))
+    return table
 
 
 def main():
-    print("Loading data...")
-    markets = load_btc_dataset()
-    btc     = load_btc_hourly_prices(
-                start=str(markets["open_date"].min()),
-                end  =str(markets["open_date"].max())
-              )
+    parser = argparse.ArgumentParser(description="Train per-asset Kalshi models")
+    parser.add_argument("--asset", action="append", dest="assets",
+                        help="Series ticker; repeatable. Default: all assets")
+    parser.add_argument("--data-dir", default=None, help="Optional Kalshi Parquet root")
+    args = parser.parse_args()
 
-    print("Building features...")
-    df, feature_cols = build_features(markets, btc)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    series_list = args.assets or ASSET_ORDER
+    if parquet_root(args.data_dir):
+        print(f"Parquet dump found at {parquet_root(args.data_dir)}")
+    else:
+        print("Parquet dump not found; using Kalshi public API + Yahoo Finance")
 
-    print("Splitting data (temporal)...")
-    X, y_clf, _ = get_X_y(df, feature_cols, "y_trade_profitable")
-    _, y_reg, _ = get_X_y(df, feature_cols, "y_convergence_pp")
-
-    X_train, X_test, y_train_clf, y_test_clf = train_test_split_temporal(X, y_clf)
-    _,       _,      y_train_reg, y_test_reg  = train_test_split_temporal(X, y_reg)
-
-    n = len(X)
-    print(f"  Train: {len(X_train):,} ({len(X_train)/n:.0%})  |  Test: {len(X_test):,} ({len(X_test)/n:.0%})")
-
-    print("Training models...")
-    lr_model,  lr_scaler, auc_lr,  probs_lr  = train_logistic(
-        X_train, y_train_clf, X_test, y_test_clf, feature_cols)
-
-    rf_model,  auc_rf,  probs_rf,  imp_rf    = train_random_forest(
-        X_train, y_train_clf, X_test, y_test_clf, feature_cols)
-
-    xgb_model, auc_xgb, probs_xgb, imp_xgb  = train_xgboost(
-        X_train, y_train_clf, X_test, y_test_clf, feature_cols)
-
-    reg_model, mae, r2 = train_gap_regression(
-        X_train, y_train_reg, X_test, y_test_reg, feature_cols)
-
-    plot_model_results(y_test_clf,
-                       probs_lr, probs_rf, probs_xgb,
-                       auc_lr,   auc_rf,   auc_xgb,
-                       imp_xgb,  feature_cols)
-
-    print("Running backtest...")
-    trades = run_backtest(
-        df            = df,
-        model_probs   = probs_xgb,
-        feature_cols  = feature_cols,
-        threshold     = 0.55,
-        position_size = 100.0,
-        transaction_cost = 0.005
-    )
-
-    if not trades.empty:
-        plot_backtest(trades)
-        trades.to_csv("output/trades_log.csv", index=False)
-
-    artifacts = {
-        "rf_model":     rf_model,
-        "xgb_model":    xgb_model,
-        "lr_model":     lr_model,
-        "lr_scaler":    lr_scaler,
-        "feature_cols": feature_cols,
-        "auc_rf":       auc_rf,
-        "auc_xgb":      auc_xgb,
-        "auc_lr":       auc_lr,
-        "imp_rf":       imp_rf,
-        "imp_xgb":      imp_xgb,
-    }
-    joblib.dump(artifacts, "output/model_artifacts.joblib")
+    rows = []
+    for series in series_list:
+        try:
+            rows.append(run_asset(series, data_dir=args.data_dir))
+        except Exception as exc:
+            print(f"{series} failed: {exc}")
+            rows.append({
+                "series": series,
+                "name": get_asset(series)["name"],
+                "sample_size": 0,
+                "status": "failed",
+                "notes": [str(exc)],
+            })
+    write_comparison(rows)
     print("Done. Output saved to output/")
 
 

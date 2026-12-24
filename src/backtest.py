@@ -15,6 +15,8 @@ def run_backtest(df, model_probs, feature_cols,
 
     test_df = df.iloc[-len(model_probs):].copy().reset_index(drop=True)
     test_df = test_df.loc[:, ~test_df.columns.duplicated()]
+    if len(test_df) != len(model_probs):
+        raise ValueError("Backtest rows and model probabilities are misaligned")
     test_df["model_prob"] = model_probs
 
     trades = []
@@ -66,6 +68,7 @@ def run_backtest(df, model_probs, feature_cols,
             "pnl_pct":       pnl / position_size * 100,
             "profitable":    int(pnl > 0),
             "exit_type":     "resolution",
+            "hold_hours":    max((pd.to_datetime(row["close_time"], utc=True) - pd.to_datetime(row["open_time"], utc=True)).total_seconds() / 3600.0, 0.0),
         })
 
     trades_df = pd.DataFrame(trades)
@@ -80,29 +83,45 @@ def run_backtest(df, model_probs, feature_cols,
     return trades_df
 
 
-def _print_stats(t, position_size):
-    n         = len(t)
-    wins      = t["profitable"].sum()
+def summarize_trades(t, position_size=100.0):
+    if t is None or t.empty:
+        return {
+            "trades": 0, "win_rate": np.nan, "total_pnl": 0.0,
+            "avg_pnl": np.nan, "sharpe": np.nan, "max_dd": np.nan,
+        }
+    n = len(t)
+    wins = t["profitable"].sum()
     total_pnl = t["pnl"].sum()
-    avg_pnl   = t["pnl"].mean()
-
+    avg_pnl = t["pnl"].mean()
     weekly_ret = t["pnl_pct"] / 100
-    sharpe     = (weekly_ret.mean() / weekly_ret.std()) * np.sqrt(52) if weekly_ret.std() > 0 else 0
-
-    cum    = t["cumulative_pnl"]
+    sharpe = (weekly_ret.mean() / weekly_ret.std()) * np.sqrt(52) if weekly_ret.std() > 0 else 0
+    cum = t["pnl"].cumsum()
     max_dd = (cum - cum.cummax()).min()
+    return {
+        "trades": int(n),
+        "win_rate": float(wins / n),
+        "total_pnl": float(total_pnl),
+        "avg_pnl": float(avg_pnl),
+        "sharpe": float(sharpe),
+        "max_dd": float(max_dd),
+        "avg_hold_hours": float(t["hold_hours"].mean()) if "hold_hours" in t.columns else np.nan,
+        "position_size": float(position_size),
+    }
 
+
+def _print_stats(t, position_size):
+    stats = summarize_trades(t, position_size)
     print(f"\nBacktest Results")
-    print(f"  Trades: {n}  |  Win rate: {wins/n:.1%}  |  Total P&L: ${total_pnl:,.2f}")
-    print(f"  Avg P&L: ${avg_pnl:.2f}  |  Sharpe: {sharpe:.2f}  |  Max DD: ${max_dd:,.2f}")
+    print(f"  Trades: {stats['trades']}  |  Win rate: {stats['win_rate']:.1%}  |  Total P&L: ${stats['total_pnl']:,.2f}")
+    print(f"  Avg P&L: ${stats['avg_pnl']:.2f}  |  Sharpe: {stats['sharpe']:.2f}  |  Max DD: ${stats['max_dd']:,.2f}")
 
 
-def plot_backtest(trades_df):
+def plot_backtest(trades_df, output_dir=None, title="BTC Kalshi Strategy — Backtest Results"):
     if trades_df.empty:
         return
 
     fig, axes = plt.subplots(2, 2, figsize=(14, 8), facecolor=BG)
-    fig.suptitle("BTC Kalshi Strategy — Backtest Results", color=TEXT, fontsize=13, fontweight="bold")
+    fig.suptitle(title, color=TEXT, fontsize=13, fontweight="bold")
 
     def style(ax):
         ax.set_facecolor(PANEL)
@@ -143,7 +162,7 @@ def plot_backtest(trades_df):
     # Win rate by gap size
     ax = axes[1, 1]; style(ax)
     trades_df["gap_bucket"] = pd.cut(
-        trades_df["gap_at_entry"],
+        trades_df["gap_at_entry"].abs(),
         bins=[0, 0.05, 0.08, 0.12, 0.20, 1.0],
         labels=["2-5pp", "5-8pp", "8-12pp", "12-20pp", "20pp+"]
     )
@@ -162,7 +181,7 @@ def plot_backtest(trades_df):
                 f"n={count}", ha="center", color=TEXT, fontsize=7.5)
 
     plt.tight_layout()
-    out_path = os.path.join(OUTPUT_DIR, "backtest_results.png")
+    out_path = os.path.join(output_dir or OUTPUT_DIR, "backtest_results.png")
     plt.savefig(out_path, dpi=180, bbox_inches="tight", facecolor=BG)
     print(f"Saved: {out_path}")
     return fig

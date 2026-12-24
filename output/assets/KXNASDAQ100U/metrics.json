@@ -1,0 +1,27 @@
+{
+  "series": "KXNASDAQ100U",
+  "name": "Nasdaq-100",
+  "yahoo": "^NDX",
+  "sample_size": 207,
+  "train_size": 165,
+  "test_size": 42,
+  "auc_lr": 0.980246913580247,
+  "auc_rf": 1.0,
+  "auc_xgb": 0.9234567901234568,
+  "auc": 0.9234567901234568,
+  "trades": 7,
+  "win_rate": 1.0,
+  "total_pnl": 344.0,
+  "sharpe": 937.585957964083,
+  "max_dd": 0.0,
+  "source": "kalshi_api",
+  "horizon": "daily",
+  "n_features": 23,
+  "status": "ok",
+  "notes": [
+    "source=kalshi_api",
+    "horizon=daily",
+    "Local Parquet dump not used; public Kalshi API fallback"
+  ],
+  "thin_sample": true
+}

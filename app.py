@@ -1,92 +1,87 @@
 """
-app.py  —  Kalshi BTC Alpha  |  Streamlit Dashboard
-====================================================
+app.py  —  Kalshi multi-asset Alpha  |  Streamlit Dashboard
 Run with:  streamlit run app.py
-
-Three tabs:
-  1. Live Signal  — current BTC price + model signal for any hypothetical strike
-  2. Backtest     — out-of-sample results, charts, trades table
-  3. Model        — ROC curves, feature importance, model metrics
+BTC remains the default baseline.
 """
 
-import sys, os
+import json
+import os
+import sys
+from datetime import datetime, timezone
+
+import joblib
+import numpy as np
+import pandas as pd
+import requests
+import streamlit as st
+import yfinance as yf
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
 
-import streamlit as st
-import pandas as pd
-import numpy as np
-import joblib
-import requests
-import yfinance as yf
-from datetime import datetime, timezone, timedelta
-from PIL import Image
+from assets import ASSET_ORDER, ASSETS, DEFAULT_ASSET, get_asset
+from data_loader import compute_fair_probability, fetch_open_markets
+from exits import live_exit_signal
 
-from data_loader import compute_fair_probability
-
-# ── Page config ───────────────────────────────────────────────────────────────
 st.set_page_config(
-    page_title="Kalshi BTC Alpha",
+    page_title="Kalshi Multi-Asset Alpha",
     page_icon="📈",
     layout="wide",
-    initial_sidebar_state="collapsed",
+    initial_sidebar_state="expanded",
 )
 
-# ── Theme CSS ─────────────────────────────────────────────────────────────────
 st.markdown("""
 <style>
-  /* Main background */
   .stApp { background-color: #0F1117; color: #E8E8E8; }
   section[data-testid="stSidebar"] { background-color: #1A1D27; }
-
-  /* Metric cards */
   div[data-testid="metric-container"] {
-      background: #1A1D27;
-      border: 1px solid #2A2D3A;
-      border-radius: 8px;
-      padding: 14px 18px;
+      background: #1A1D27; border: 1px solid #2A2D3A;
+      border-radius: 8px; padding: 14px 18px;
   }
   div[data-testid="metric-container"] label { color: #888A99 !important; font-size: 12px; }
   div[data-testid="metric-container"] div[data-testid="stMetricValue"] {
       font-size: 28px; font-weight: 700;
   }
-
-  /* Tabs */
   .stTabs [data-baseweb="tab-list"] { background: #1A1D27; border-radius: 8px; gap: 4px; padding: 4px; }
   .stTabs [data-baseweb="tab"] { color: #888A99; border-radius: 6px; padding: 8px 22px; }
   .stTabs [aria-selected="true"] { background: #00C48C !important; color: #0F1117 !important; font-weight: 700; }
-
-  /* Signal box */
-  .signal-buy  { background:#0d3b2e; border:2px solid #00C48C; border-radius:12px; padding:24px 32px; text-align:center; }
-  .signal-sell { background:#3b1414; border:2px solid #E74C3C; border-radius:12px; padding:24px 32px; text-align:center; }
-  .signal-skip { background:#2a2d3a; border:2px solid #555;    border-radius:12px; padding:24px 32px; text-align:center; }
-
-  /* Dataframe */
-  .stDataFrame { border: 1px solid #2A2D3A; border-radius: 8px; }
-
-  /* Section headers */
   h1, h2, h3 { color: #E8E8E8 !important; }
-
-  /* Top accent bar */
   .top-bar { height:4px; background:linear-gradient(90deg,#00C48C,#4A90D9); border-radius:2px; margin-bottom:20px; }
-
-  /* Info boxes */
   .info-card { background:#1A1D27; border-left:3px solid #00C48C; padding:12px 16px; border-radius:4px; margin:8px 0; }
 </style>
 """, unsafe_allow_html=True)
 
-OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "output")
+ROOT = os.path.dirname(__file__)
+OUTPUT_DIR = os.path.join(ROOT, "output")
 
-# ── Load artifacts (cached) ───────────────────────────────────────────────────
+
+def asset_output_dir(series: str) -> str:
+    per = os.path.join(OUTPUT_DIR, "assets", series)
+    if os.path.isdir(per):
+        return per
+    if series == DEFAULT_ASSET:
+        return OUTPUT_DIR
+    return per
+
+
 @st.cache_resource(show_spinner="Loading model…")
-def load_artifacts():
-    path = os.path.join(OUTPUT_DIR, "model_artifacts.joblib")
+def load_artifacts(series: str):
+    path = os.path.join(asset_output_dir(series), "model_artifacts.joblib")
+    if not os.path.exists(path) and series == DEFAULT_ASSET:
+        path = os.path.join(OUTPUT_DIR, "model_artifacts.joblib")
     if not os.path.exists(path):
         return None
-    return joblib.load(path)
+    arts = joblib.load(path)
+    cols = arts.get("feature_cols") or []
+    model = arts.get("rf_model")
+    expected = getattr(model, "n_features_in_", None)
+    if expected is not None and expected != len(cols):
+        arts["_schema_error"] = (
+            f"Saved model expects {expected} features but feature_cols lists {len(cols)}"
+        )
+    return arts
 
 
 def _compute_features_from_series(closes: pd.Series):
-    """Compute momentum/vol/RSI from a price series."""
     def _rsi(s, w=336):
         d = s.diff()
         g = d.clip(lower=0).rolling(w, min_periods=14).mean()
@@ -96,505 +91,408 @@ def _compute_features_from_series(closes: pd.Series):
 
     ret_1h = closes.pct_change(1)
     return {
-        "ret_1d": float(closes.pct_change(24).iloc[-1]),
-        "ret_3d": float(closes.pct_change(72).iloc[-1]),
-        "ret_7d": float(closes.pct_change(168).iloc[-1]),
-        "vol_1d": float(ret_1h.rolling(24).std().iloc[-1]),
-        "vol_7d": float(ret_1h.rolling(168).std().iloc[-1]),
-        "rsi":    _rsi(closes),
+        "ret_1d": float(closes.pct_change(24).iloc[-1]) if len(closes) > 24 else 0.0,
+        "ret_3d": float(closes.pct_change(72).iloc[-1]) if len(closes) > 72 else 0.0,
+        "ret_7d": float(closes.pct_change(168).iloc[-1]) if len(closes) > 168 else 0.0,
+        "vol_1d": float(ret_1h.rolling(24).std().iloc[-1]) if len(closes) > 24 else 0.002,
+        "vol_7d": float(ret_1h.rolling(168).std().iloc[-1]) if len(closes) > 168 else 0.002,
+        "rsi": _rsi(closes) if len(closes) > 20 else 50.0,
     }
 
 
-@st.cache_data(ttl=300, show_spinner="Fetching BTC price…")
-def fetch_btc():
-    """Return latest BTC price + momentum features.
-    Tries yfinance first, falls back to CoinGecko public API."""
-
-    # ── Attempt 1: yfinance ───────────────────────────────────────────────────
+@st.cache_data(ttl=300, show_spinner="Fetching spot price…")
+def fetch_spot(yahoo: str, short: str):
     try:
-        btc = yf.download("BTC-USD", period="30d", interval="1h", progress=False, auto_adjust=True)
-        btc.columns = [c[0].lower() if isinstance(c, tuple) else c.lower() for c in btc.columns]
-        if not btc.empty and len(btc) > 50:
-            price = float(btc["close"].iloc[-1])
-            feats = _compute_features_from_series(btc["close"])
-            return price, feats
+        px = yf.download(yahoo, period="30d", interval="1h", progress=False, auto_adjust=True)
+        px.columns = [c[0].lower() if isinstance(c, tuple) else str(c).lower() for c in px.columns]
+        if not px.empty and len(px) > 50:
+            return float(px["close"].iloc[-1]), _compute_features_from_series(px["close"])
     except Exception:
         pass
 
-    # ── Attempt 2: CoinGecko public API (no key needed) ───────────────────────
-    try:
-        # Current price
-        r = requests.get(
-            "https://api.coingecko.com/api/v3/simple/price",
-            params={"ids": "bitcoin", "vs_currencies": "usd"},
-            timeout=10
-        )
-        price = float(r.json()["bitcoin"]["usd"])
-
-        # Hourly history for the last 30 days
-        r2 = requests.get(
-            "https://api.coingecko.com/api/v3/coins/bitcoin/market_chart",
-            params={"vs_currency": "usd", "days": "30", "interval": "hourly"},
-            timeout=15
-        )
-        data = r2.json()
-        if "prices" in data and len(data["prices"]) > 50:
-            closes = pd.Series(
-                [p[1] for p in data["prices"]],
-                index=pd.to_datetime([p[0] for p in data["prices"]], unit="ms", utc=True)
+    if short == "BTC":
+        try:
+            r = requests.get(
+                "https://api.coingecko.com/api/v3/simple/price",
+                params={"ids": "bitcoin", "vs_currencies": "usd"}, timeout=10,
             )
-            feats = _compute_features_from_series(closes)
-        else:
-            feats = {"ret_1d": 0, "ret_3d": 0, "ret_7d": 0,
-                     "vol_1d": 0.002, "vol_7d": 0.002, "rsi": 50.0}
-        return price, feats
-    except Exception:
-        pass
-
-    # ── Attempt 3: Binance public API ─────────────────────────────────────────
-    try:
-        r = requests.get(
-            "https://api.binance.com/api/v3/ticker/price",
-            params={"symbol": "BTCUSDT"}, timeout=8
-        )
-        price = float(r.json()["price"])
-        feats = {"ret_1d": 0, "ret_3d": 0, "ret_7d": 0,
-                 "vol_1d": 0.002, "vol_7d": 0.002, "rsi": 50.0}
-        return price, feats
-    except Exception:
-        pass
-
+            price = float(r.json()["bitcoin"]["usd"])
+            r2 = requests.get(
+                "https://api.coingecko.com/api/v3/coins/bitcoin/market_chart",
+                params={"vs_currency": "usd", "days": "30", "interval": "hourly"}, timeout=15,
+            )
+            data = r2.json()
+            if "prices" in data and len(data["prices"]) > 50:
+                closes = pd.Series(
+                    [p[1] for p in data["prices"]],
+                    index=pd.to_datetime([p[0] for p in data["prices"]], unit="ms", utc=True),
+                )
+                return price, _compute_features_from_series(closes)
+            return price, {"ret_1d": 0, "ret_3d": 0, "ret_7d": 0, "vol_1d": 0.002, "vol_7d": 0.002, "rsi": 50.0}
+        except Exception:
+            pass
+        try:
+            r = requests.get("https://api.binance.com/api/v3/ticker/price",
+                             params={"symbol": "BTCUSDT"}, timeout=8)
+            return float(r.json()["price"]), {"ret_1d": 0, "ret_3d": 0, "ret_7d": 0,
+                                              "vol_1d": 0.002, "vol_7d": 0.002, "rsi": 50.0}
+        except Exception:
+            pass
     return None, {}
 
 
-def make_feature_vector(btc_price, strike, btc_feats, artifacts):
-    """
-    Build a 1-row feature vector matching the training schema.
-    Uses rolling_win_rate=0.5 and gap_vs_avg=1.0 as neutral defaults
-    (no historical context at inference time — conservative assumption).
-    """
+@st.cache_data(ttl=120, show_spinner="Fetching Kalshi markets…")
+def load_open_markets(series: str):
+    try:
+        return fetch_open_markets(series)
+    except Exception:
+        return pd.DataFrame()
+
+
+def make_feature_vector(spot, strike, feats, artifacts, entry_prob, hours):
     fp = compute_fair_probability(
-        btc_price=btc_price,
-        strike=strike,
-        vol_hourly=btc_feats.get("vol_7d", 0.035 / np.sqrt(24)),
-        hours=25,
+        btc_price=spot, strike=strike,
+        vol_hourly=feats.get("vol_7d", 0.035 / np.sqrt(24)),
+        hours=hours,
     )
-    # Typical Kalshi entry prob ≈ fair prob for liquid markets
-    entry_prob_est = fp
-
-    gap       = fp - entry_prob_est
-    gap_abs   = abs(gap)
-    gap_pct   = gap / (fp + 1e-6)
-    gap_vs_avg = 1.0          # neutral default
-
-    dist_to_strike = btc_price - strike
-    dist_pct       = dist_to_strike / strike
-    abs_dist_pct   = abs(dist_pct)
-    btc_above      = int(btc_price > strike)
-    near_money     = int(abs_dist_pct < 0.02)
-
-    r1 = btc_feats.get("ret_1d", 0)
-    r3 = btc_feats.get("ret_3d", 0)
-    r7 = btc_feats.get("ret_7d", 0)
+    gap = fp - entry_prob
+    dist_pct = (spot - strike) / strike
+    r1, r3, r7 = feats.get("ret_1d", 0), feats.get("ret_3d", 0), feats.get("ret_7d", 0)
     momentum = r1 * 0.5 + r3 * 0.3 + r7 * 0.2
-
-    vol_7d   = btc_feats.get("vol_7d", 0.035 / np.sqrt(24))
-    high_vol = int(vol_7d > 0.04)
-    rsi_val  = btc_feats.get("rsi", 50.0)
-    overbought = int(rsi_val > 70)
-    oversold   = int(rsi_val < 30)
-    strong_trend = int(abs(momentum) > 0.03)
-
+    vol_7d = feats.get("vol_7d", 0.035 / np.sqrt(24))
+    rsi_val = feats.get("rsi", 50.0)
     now = datetime.now(timezone.utc)
-
-    feature_cols = artifacts["feature_cols"]
     vals = {
-        "gap": gap, "gap_abs": gap_abs, "gap_pct": gap_pct, "gap_vs_avg": gap_vs_avg,
+        "gap": gap, "gap_abs": abs(gap), "gap_pct": gap / (fp + 1e-6), "gap_vs_avg": 1.0,
         "ret_1d": r1, "ret_3d": r3, "ret_7d": r7,
-        "vol_1d": btc_feats.get("vol_1d", vol_7d),
-        "vol_7d": vol_7d, "rsi": rsi_val,
-        "dist_pct": dist_pct, "abs_dist_pct": abs_dist_pct,
-        "btc_above_strike": btc_above, "near_money": near_money,
-        "momentum_score": momentum, "high_vol": high_vol,
-        "overbought": overbought, "oversold": oversold, "strong_trend": strong_trend,
+        "vol_1d": feats.get("vol_1d", vol_7d), "vol_7d": vol_7d, "rsi": rsi_val,
+        "dist_pct": dist_pct, "abs_dist_pct": abs(dist_pct),
+        "btc_above_strike": int(spot > strike), "near_money": int(abs(dist_pct) < 0.02),
+        "momentum_score": momentum, "high_vol": int(vol_7d > 0.04),
+        "overbought": int(rsi_val > 70), "oversold": int(rsi_val < 30),
+        "strong_trend": int(abs(momentum) > 0.03),
         "hour_of_day": now.hour, "day_of_week": now.weekday(), "month": now.month,
         "rolling_win_rate": 0.5,
     }
-    row = np.array([vals[c] for c in feature_cols]).reshape(1, -1)
-    return row, fp, momentum, btc_above, entry_prob_est
+    cols = artifacts["feature_cols"]
+    row = np.array([vals[c] for c in cols], dtype=float).reshape(1, -1)
+    expected = getattr(artifacts.get("rf_model"), "n_features_in_", row.shape[1])
+    if row.shape[1] != expected:
+        raise ValueError(f"Live vector has {row.shape[1]} features; model expects {expected}")
+    return row, fp, momentum, int(spot > strike), entry_prob
 
 
-# ── Header ────────────────────────────────────────────────────────────────────
+def fmt_price(asset, value):
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return "—"
+    prefix = asset["price_prefix"]
+    if asset["kind"] == "fx":
+        return f"{prefix}{value:,.4f}"
+    if asset["short"] in ("DOGE", "XRP"):
+        return f"{prefix}{value:,.4f}"
+    if asset["kind"] == "index":
+        return f"{value:,.2f}"
+    return f"{prefix}{value:,.2f}"
+
+
+# ── Sidebar ───────────────────────────────────────────────────────────────────
+st.sidebar.markdown("### Asset")
+series = st.sidebar.selectbox(
+    "Market",
+    ASSET_ORDER,
+    index=ASSET_ORDER.index(DEFAULT_ASSET),
+    format_func=lambda s: f"{ASSETS[s]['short']}  ·  {s}",
+)
+asset = get_asset(series)
+st.sidebar.caption("BTC is the default baseline. Each asset uses its own model.")
+
 st.markdown('<div class="top-bar"></div>', unsafe_allow_html=True)
-col_h1, col_h2 = st.columns([3, 1])
-with col_h1:
-    st.markdown("## 📈  Kalshi BTC Alpha")
-    st.markdown("<span style='color:#888A99;font-size:14px;'>Machine Learning Trading System for Bitcoin Prediction Markets  |  FINA 4390</span>",
-                unsafe_allow_html=True)
-with col_h2:
-    st.markdown(f"<div style='text-align:right;color:#888A99;font-size:12px;padding-top:16px;'>Last updated<br><b style='color:#E8E8E8'>{datetime.now().strftime('%b %d, %Y %H:%M')}</b></div>",
-                unsafe_allow_html=True)
-
+st.markdown(f"## Kalshi {asset['name']} Alpha")
+st.markdown(
+    f"<span style='color:#888A99;font-size:14px;'>{series}  ·  Yahoo {asset['yahoo']}  ·  separate model, not pooled</span>",
+    unsafe_allow_html=True,
+)
 st.divider()
 
-# ── Load data ─────────────────────────────────────────────────────────────────
-artifacts = load_artifacts()
-btc_price, btc_feats = fetch_btc()
+artifacts = load_artifacts(series)
+spot, feats = fetch_spot(asset["yahoo"], asset["short"])
+open_mkts = load_open_markets(series)
+artifacts_ok = artifacts is not None and not artifacts.get("_schema_error")
+if artifacts and artifacts.get("_schema_error"):
+    st.error(artifacts["_schema_error"] + ". Retrain with `python main.py --asset " + series + "`.")
 
-artifacts_ok = artifacts is not None
-btc_ok       = btc_price is not None
+tab1, tab2, tab3, tab4 = st.tabs([
+    "Live Signal", "Backtest Results", "Model Performance", "Cross-Asset Comparison",
+])
 
-# ── Tabs ──────────────────────────────────────────────────────────────────────
-tab1, tab2, tab3 = st.tabs(["🎯  Live Signal", "📊  Backtest Results", "🤖  Model Performance"])
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# TAB 1 — LIVE SIGNAL
-# ══════════════════════════════════════════════════════════════════════════════
 with tab1:
-
-    if not btc_ok:
-        st.error("Could not fetch BTC price from Yahoo Finance. Check your internet connection.")
-        st.stop()
-
-    # ── Current BTC snapshot ──────────────────────────────────────────────────
-    st.markdown("### Current Market Conditions")
-    c1, c2, c3, c4, c5 = st.columns(5)
-
-    ret1 = btc_feats.get("ret_1d", 0)
-    ret7 = btc_feats.get("ret_7d", 0)
-    mom  = btc_feats.get("ret_1d",0)*0.5 + btc_feats.get("ret_3d",0)*0.3 + btc_feats.get("ret_7d",0)*0.2
-    rsi  = btc_feats.get("rsi", 50)
-    vol7 = btc_feats.get("vol_7d", 0)
-
-    c1.metric("BTC Price",       f"${btc_price:,.0f}")
-    c2.metric("1-Day Return",    f"{ret1*100:+.2f}%",   delta_color="normal")
-    c3.metric("7-Day Return",    f"{ret7*100:+.2f}%",   delta_color="normal")
-    c4.metric("RSI (14-day)",    f"{rsi:.1f}",
-              delta="Overbought" if rsi>70 else ("Oversold" if rsi<30 else "Neutral"),
-              delta_color="inverse" if rsi>70 else ("normal" if rsi<30 else "off"))
-    c5.metric("Vol (7d hourly)", f"{vol7*100:.3f}%")
-
-    st.divider()
-
-    # ── Strike input ──────────────────────────────────────────────────────────
-    st.markdown("### Generate Trade Signal")
-    st.markdown("<span style='color:#888A99;font-size:13px;'>Enter the strike price from any open Kalshi BTC daily market to get the model's signal.</span>",
-                unsafe_allow_html=True)
-
-    col_in1, col_in2, col_in3 = st.columns([2, 1, 1])
-    with col_in1:
-        strike_input = st.number_input(
-            "Strike Price ($)",
-            min_value=10_000.0,
-            max_value=500_000.0,
-            value=float(round(btc_price / 1000) * 1000),
-            step=500.0,
-            format="%.0f",
-            help="The BTC threshold from the Kalshi market — e.g. 'Will BTC close above $95,000?'"
-        )
-    with col_in2:
-        threshold = st.slider("Signal Threshold", 0.50, 0.75, 0.55, 0.01,
-                               help="Only trade when model confidence exceeds this")
-    with col_in3:
-        position_size = st.number_input("Position Size ($)", 10, 10000, 100, 10)
-
-    st.markdown("")
-
-    # Compute features (works with or without ML model)
-    # Use neutral feature_cols if artifacts not loaded yet
-    _cols = artifacts["feature_cols"] if artifacts_ok else None
-    if artifacts_ok:
-        fv, fair_prob, momentum_score, btc_above, entry_est = make_feature_vector(
-            btc_price, strike_input, btc_feats, artifacts
-        )
-        rf_prob  = float(artifacts["rf_model"].predict_proba(fv)[0, 1])
-        xgb_prob = float(artifacts["xgb_model"].predict_proba(fv)[0, 1])
-        avg_prob = (rf_prob + xgb_prob) / 2
+    if spot is None:
+        st.error(f"Could not fetch {asset['yahoo']} from Yahoo Finance.")
     else:
-        # Rule-based fallback — compute key values directly
-        vol_7d = btc_feats.get("vol_7d", 0.035 / np.sqrt(24))
-        fair_prob = compute_fair_probability(btc_price, strike_input, vol_7d, 25)
-        r1 = btc_feats.get("ret_1d", 0)
-        r3 = btc_feats.get("ret_3d", 0)
-        r7 = btc_feats.get("ret_7d", 0)
-        momentum_score = r1 * 0.5 + r3 * 0.3 + r7 * 0.2
-        btc_above  = int(btc_price > strike_input)
-        entry_est  = fair_prob
-        rf_prob = xgb_prob = avg_prob = None
+        st.markdown("### Current Market Conditions")
+        c1, c2, c3, c4, c5 = st.columns(5)
+        ret1 = feats.get("ret_1d", 0)
+        ret7 = feats.get("ret_7d", 0)
+        rsi = feats.get("rsi", 50)
+        vol7 = feats.get("vol_7d", 0)
+        c1.metric(f"{asset['short']} Price", fmt_price(asset, spot))
+        c2.metric("1-Day Return", f"{ret1*100:+.2f}%")
+        c3.metric("7-Day Return", f"{ret7*100:+.2f}%")
+        c4.metric("RSI", f"{rsi:.1f}")
+        c5.metric("Vol (7d hourly)", f"{vol7*100:.3f}%")
+        st.divider()
 
-    # ── Direction logic (mirrors backtest.py) ─────────────────────────────
-    above   = btc_above == 1
-    mom_pos = momentum_score > 0
+        default_strike = float(spot)
+        default_entry = 0.50
+        hours = float(asset["hours_default"])
+        if open_mkts is not None and not open_mkts.empty and open_mkts["strike"].notna().any():
+            open_mkts = open_mkts.dropna(subset=["strike"]).copy()
+            open_mkts["dist"] = (open_mkts["strike"] - spot).abs()
+            nearest = open_mkts.sort_values("dist").iloc[0]
+            default_strike = float(nearest["strike"])
+            if pd.notna(nearest.get("yes_mid")):
+                default_entry = float(nearest["yes_mid"])
+            try:
+                ot = pd.to_datetime(nearest["open_time"], utc=True)
+                ct = pd.to_datetime(nearest["close_time"], utc=True)
+                hours = max((ct - ot).total_seconds() / 3600.0, 1.0)
+            except Exception:
+                pass
 
-    if above and mom_pos:
-        direction = "BUY YES"
-        direction_rationale = "BTC is above strike AND momentum is positive — YES likely holds."
-    elif not above and not mom_pos:
-        direction = "BUY NO"
-        direction_rationale = "BTC is below strike AND momentum is negative — NO likely holds."
-    else:
-        direction = "SKIP"
-        direction_rationale = "BTC position and momentum conflict — no trade."
-
-    entry_near = 0.38 <= entry_est <= 0.62
-
-    if artifacts_ok:
-        if direction == "SKIP" or avg_prob < threshold or not entry_near:
-            final_signal = "SKIP"
-        else:
-            final_signal = direction
-    else:
-        # Without model, use pure rule-based signal
-        final_signal = direction if entry_near else "SKIP"
-
-    # ── Signal display ────────────────────────────────────────────────────
-    bg_map     = {"BUY YES": "#0d3b2e", "BUY NO": "#3b1414",  "SKIP": "#2a2d3a"}
-    border_map = {"BUY YES": "#00C48C", "BUY NO": "#E74C3C",  "SKIP": "#555555"}
-    color_map  = {"BUY YES": "#00C48C", "BUY NO": "#E74C3C",  "SKIP": "#888A99"}
-    sig_bg     = bg_map[final_signal]
-    sig_border = border_map[final_signal]
-    color      = color_map[final_signal]
-
-    sig_col, detail_col = st.columns([1, 2])
-
-    with sig_col:
-        conf_line = (f"Confidence: <b style='color:{color}'>{avg_prob:.1%}</b>"
-                     if artifacts_ok else
-                     "<span style='color:#888A99'>Rule-based signal</span>")
-        st.markdown(f"""
-        <div style="background:{sig_bg};border:2px solid {sig_border};border-radius:12px;
-                    padding:24px 32px;text-align:center;">
-          <div style="font-size:13px;color:#888A99;margin-bottom:6px;">MODEL SIGNAL</div>
-          <div style="font-size:42px;font-weight:900;color:{color};">{final_signal}</div>
-          <div style="font-size:13px;color:#888A99;margin-top:8px;">{conf_line}</div>
-        </div>
-        """, unsafe_allow_html=True)
-
-    with detail_col:
-        st.markdown("**Signal Breakdown**")
-        if artifacts_ok:
-            d1, d2 = st.columns(2)
-            d1.metric("Random Forest", f"{rf_prob:.1%}")
-            d2.metric("XGBoost",       f"{xgb_prob:.1%}")
-        else:
-            st.markdown("<span style='color:#888A99;font-size:13px;'>ML scores unavailable — model not loaded</span>",
-                        unsafe_allow_html=True)
-
-        st.markdown(f"""
-        <div class="info-card">
-          <b>Direction logic:</b> {direction_rationale}<br>
-          <b>Fair value (Black-Scholes):</b> {fair_prob:.1%} &nbsp;|&nbsp;
-          <b>Entry estimate:</b> {entry_est:.1%} &nbsp;|&nbsp;
-          <b>Gap:</b> {(fair_prob - entry_est)*100:+.1f}pp
-        </div>
-        """, unsafe_allow_html=True)
-
-    if final_signal != "SKIP":
-        tc = 0.005
-        if final_signal == "BUY YES":
-            effective_entry = entry_est + tc
-            breakeven = effective_entry
-        else:
-            effective_entry = (1 - entry_est) + tc
-            breakeven = effective_entry
-
-        exp_pnl = (0.583 - effective_entry) * position_size
-        st.markdown(f"""
-        <div class="info-card" style="border-left-color:#F5A623;">
-          <b>Position size:</b> ${position_size}  &nbsp;|&nbsp;
-          <b>Entry price:</b> {effective_entry:.2f}  &nbsp;|&nbsp;
-          <b>Break-even win rate:</b> {breakeven:.1%}<br>
-          <b>Expected P&L</b> (at 58% model win rate): <span style="color:#00C48C"><b>${exp_pnl:+.2f}</b></span>
-        </div>
-        """, unsafe_allow_html=True)
-
-        # ── Nearby strikes scanner ────────────────────────────────────────────
-    st.divider()
-    st.markdown("### Strike Scanner  —  Signals Across Range")
-    st.markdown("<span style='color:#888A99;font-size:13px;'>Scans ±5% from current BTC price across 11 candidate strikes</span>",
-                unsafe_allow_html=True)
-
-    strikes = np.linspace(btc_price * 0.95, btc_price * 1.05, 11)
-    rows = []
-    for s in strikes:
-        vol_7d_s = btc_feats.get("vol_7d", 0.035 / np.sqrt(24))
-        fp2 = compute_fair_probability(btc_price, s, vol_7d_s, 25)
-        r1s = btc_feats.get("ret_1d", 0)
-        r3s = btc_feats.get("ret_3d", 0)
-        r7s = btc_feats.get("ret_7d", 0)
-        mom2 = r1s * 0.5 + r3s * 0.3 + r7s * 0.2
-        ab2  = int(btc_price > s)
-        ep2  = fp2
+        st.markdown("### Generate Trade Signal")
+        col_in1, col_in2, col_in3, col_in4 = st.columns([2, 1, 1, 1])
+        with col_in1:
+            strike_input = st.number_input(
+                "Strike",
+                min_value=float(asset["strike_min"]),
+                max_value=float(asset["strike_max"]),
+                value=float(np.clip(default_strike, asset["strike_min"], asset["strike_max"])),
+                step=float(asset["strike_step"]),
+            )
+        with col_in2:
+            entry_input = st.number_input("Kalshi YES price", 0.01, 0.99, float(np.clip(default_entry, 0.01, 0.99)), 0.01)
+        with col_in3:
+            threshold = st.slider("Signal Threshold", 0.50, 0.75, 0.55, 0.01)
+        with col_in4:
+            position_size = st.number_input("Contracts", 10, 10000, 100, 10)
 
         if artifacts_ok:
-            fv2, _, _, _, _ = make_feature_vector(btc_price, s, btc_feats, artifacts)
-            rp = float(artifacts["rf_model"].predict_proba(fv2)[0, 1])
-            xp = float(artifacts["xgb_model"].predict_proba(fv2)[0, 1])
-            ap = (rp + xp) / 2
+            fv, fair_prob, momentum_score, above_flag, entry_est = make_feature_vector(
+                spot, strike_input, feats, artifacts, entry_input, hours
+            )
+            rf_prob = float(artifacts["rf_model"].predict_proba(fv)[0, 1])
+            xgb_prob = float(artifacts["xgb_model"].predict_proba(fv)[0, 1])
+            avg_prob = (rf_prob + xgb_prob) / 2
         else:
-            rp = xp = ap = None
+            vol_7d = feats.get("vol_7d", 0.035 / np.sqrt(24))
+            fair_prob = compute_fair_probability(spot, strike_input, vol_7d, hours)
+            momentum_score = feats.get("ret_1d", 0) * 0.5 + feats.get("ret_3d", 0) * 0.3 + feats.get("ret_7d", 0) * 0.2
+            above_flag = int(spot > strike_input)
+            entry_est = entry_input
+            rf_prob = xgb_prob = avg_prob = None
 
-        above2   = ab2 == 1
-        mom_pos2 = mom2 > 0
-        if above2 and mom_pos2:           dir2 = "BUY YES"
-        elif not above2 and not mom_pos2: dir2 = "BUY NO"
-        else:                             dir2 = "SKIP"
+        above = above_flag == 1
+        mom_pos = momentum_score > 0
+        if above and mom_pos:
+            direction, rationale = "BUY YES", "Spot is above strike and momentum is positive."
+        elif (not above) and (not mom_pos):
+            direction, rationale = "BUY NO", "Spot is below strike and momentum is negative."
+        else:
+            direction, rationale = "SKIP", "Spot position and momentum conflict."
 
-        entry_ok2 = 0.38 <= ep2 <= 0.62
+        entry_near = 0.38 <= entry_est <= 0.62
         if artifacts_ok:
-            sig2 = dir2 if (ap >= threshold and entry_ok2 and dir2 != "SKIP") else "SKIP"
+            final_signal = direction if (direction != "SKIP" and avg_prob >= threshold and entry_near) else "SKIP"
         else:
-            sig2 = dir2 if (entry_ok2 and dir2 != "SKIP") else "SKIP"
+            final_signal = direction if entry_near else "SKIP"
 
-        row = {
-            "Strike":       f"${s:,.0f}",
-            "BTC vs Strike":f"{((btc_price-s)/s*100):+.1f}%",
-            "Fair Prob":    f"{fp2:.1%}",
-            "RF Conf":      f"{rp:.1%}" if rp is not None else "—",
-            "XGB Conf":     f"{xp:.1%}" if xp is not None else "—",
-            "Direction":    dir2,
-            "Signal":       sig2,
-        }
-        rows.append(row)
+        color = {"BUY YES": "#00C48C", "BUY NO": "#E74C3C", "SKIP": "#888A99"}[final_signal]
+        bg = {"BUY YES": "#0d3b2e", "BUY NO": "#3b1414", "SKIP": "#2a2d3a"}[final_signal]
+        border = {"BUY YES": "#00C48C", "BUY NO": "#E74C3C", "SKIP": "#555555"}[final_signal]
+        sig_col, detail_col = st.columns([1, 2])
+        with sig_col:
+            conf = f"Confidence: <b style='color:{color}'>{avg_prob:.1%}</b>" if artifacts_ok else "Rule-based signal"
+            st.markdown(
+                f"""<div style="background:{bg};border:2px solid {border};border-radius:12px;padding:24px 32px;text-align:center;">
+                <div style="font-size:13px;color:#888A99;">MODEL SIGNAL</div>
+                <div style="font-size:42px;font-weight:900;color:{color};">{final_signal}</div>
+                <div style="font-size:13px;color:#888A99;margin-top:8px;">{conf}</div></div>""",
+                unsafe_allow_html=True,
+            )
+        with detail_col:
+            st.markdown("**Signal Breakdown**")
+            if artifacts_ok:
+                d1, d2 = st.columns(2)
+                d1.metric("Random Forest", f"{rf_prob:.1%}")
+                d2.metric("XGBoost", f"{xgb_prob:.1%}")
+            st.markdown(
+                f"""<div class="info-card"><b>Direction:</b> {rationale}<br>
+                <b>Fair value:</b> {fair_prob:.1%} &nbsp;|&nbsp; <b>Kalshi YES:</b> {entry_est:.1%}
+                &nbsp;|&nbsp; <b>Gap:</b> {(fair_prob - entry_est)*100:+.1f}pp</div>""",
+                unsafe_allow_html=True,
+            )
 
-    scan_df = pd.DataFrame(rows)
+        st.divider()
+        st.markdown("### Model-driven exit signal")
+        st.caption("Scores an open position with `live_exit_signal`. This dashboard does not place orders.")
+        e1, e2, e3, e4 = st.columns(4)
+        with e1:
+            exit_side = st.selectbox("Open side", ["YES", "NO"])
+        with e2:
+            exit_entry = st.number_input("Entry price", 0.01, 0.99, float(np.clip(entry_input, 0.01, 0.99)), 0.01)
+        with e3:
+            exit_bid = st.number_input("YES bid", 0.00, 0.99, float(np.clip(entry_input - 0.01, 0.00, 0.99)), 0.01)
+        with e4:
+            exit_ask = st.number_input("YES ask", 0.01, 1.00, float(np.clip(entry_input + 0.01, 0.01, 1.00)), 0.01)
+        if artifacts_ok and avg_prob is not None:
+            exit_score = live_exit_signal(
+                position={"buy_yes": exit_side == "YES", "entry_price": exit_entry, "contracts": position_size},
+                market={"yes_bid": exit_bid, "yes_ask": exit_ask, "hours_left": hours},
+                model_state={"p_model": avg_prob, "fair_prob": fair_prob, "gap": fair_prob - entry_input},
+            )
+            x1, x2, x3, x4 = st.columns(4)
+            x1.metric("Exit action", exit_score["action"])
+            x2.metric("p_win", f"{exit_score['p_win']:.1%}")
+            x3.metric("Net bid", f"{exit_score['net_bid']:.3f}")
+            x4.metric("Hold EV", f"{exit_score['hold_ev']:+.3f}")
+            st.markdown(
+                f"<div class='info-card'><b>Reason:</b> {exit_score['reason']} "
+                f"({', '.join(exit_score['reasons']) or 'hold'})<br>"
+                f"<b>Spread:</b> {exit_score['spread']:.3f} &nbsp;|&nbsp; "
+                f"<b>Fee/contract:</b> {exit_score['fee_per_contract']:.3f}</div>",
+                unsafe_allow_html=True,
+            )
+        else:
+            st.info("Model-driven exit needs a trained artifact for this asset.")
 
-    def color_signal(val):
-        if val == "BUY YES": return "color: #00C48C; font-weight: bold"
-        if val == "BUY NO":  return "color: #E74C3C; font-weight: bold"
-        return "color: #888A99"
+        st.divider()
+        st.markdown("### Open Contract Scanner")
+        if open_mkts is None or open_mkts.empty:
+            st.info("No open Kalshi markets returned for this series.")
+        else:
+            rows = []
+            scan = open_mkts.dropna(subset=["strike"]).copy()
+            scan["dist"] = (scan["strike"] - spot).abs()
+            for _, m in scan.sort_values("dist").head(15).iterrows():
+                entry = float(m["yes_mid"]) if pd.notna(m.get("yes_mid")) else fair_prob
+                try:
+                    ot = pd.to_datetime(m["open_time"], utc=True)
+                    ct = pd.to_datetime(m["close_time"], utc=True)
+                    h = max((ct - ot).total_seconds() / 3600.0, 1.0)
+                except Exception:
+                    h = hours
+                fp2 = compute_fair_probability(spot, float(m["strike"]), feats.get("vol_7d", 0.01), h)
+                if artifacts_ok:
+                    fv2, _, mom2, ab2, ep2 = make_feature_vector(
+                        spot, float(m["strike"]), feats, artifacts, entry, h
+                    )
+                    ap = (float(artifacts["rf_model"].predict_proba(fv2)[0, 1]) +
+                          float(artifacts["xgb_model"].predict_proba(fv2)[0, 1])) / 2
+                else:
+                    mom2 = momentum_score
+                    ab2 = int(spot > float(m["strike"]))
+                    ap = None
+                    ep2 = entry
+                if ab2 == 1 and mom2 > 0:
+                    dir2 = "BUY YES"
+                elif ab2 == 0 and mom2 < 0:
+                    dir2 = "BUY NO"
+                else:
+                    dir2 = "SKIP"
+                entry_ok = 0.38 <= ep2 <= 0.62
+                sig2 = dir2 if (artifacts_ok and ap is not None and ap >= threshold and entry_ok and dir2 != "SKIP") or (
+                    (not artifacts_ok) and entry_ok and dir2 != "SKIP"
+                ) else "SKIP"
+                rows.append({
+                    "Ticker": m["ticker"],
+                    "Strike": fmt_price(asset, float(m["strike"])),
+                    "YES": f"{entry:.1%}",
+                    "Fair": f"{fp2:.1%}",
+                    "Gap pp": f"{(fp2 - entry)*100:+.1f}",
+                    "Conf": f"{ap:.1%}" if ap is not None else "—",
+                    "Signal": sig2,
+                })
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
-    st.dataframe(
-        scan_df.style.map(color_signal, subset=["Signal", "Direction"]),
-        use_container_width=True, hide_index=True
-    )
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# TAB 2 — BACKTEST
-# ══════════════════════════════════════════════════════════════════════════════
 with tab2:
-    st.markdown("### Out-of-Sample Backtest Results")
-    st.markdown("<span style='color:#888A99;font-size:13px;'>Aug – Nov 2025  |  $100 per trade  |  Random Forest model  |  Threshold: 55%</span>",
-                unsafe_allow_html=True)
-
-    trades_path = os.path.join(OUTPUT_DIR, "trades_log.csv")
+    st.markdown(f"### {asset['name']} out-of-sample backtest")
+    trades_path = os.path.join(asset_output_dir(series), "trades_log.csv")
     if not os.path.exists(trades_path):
-        st.warning("No trades_log.csv found. Run `python3 main.py` first.")
+        st.warning(f"No trades_log.csv for {series}. Run `python main.py --asset {series}` first.")
     else:
         trades = pd.read_csv(trades_path)
-
-        # ── KPI row ───────────────────────────────────────────────────────────
         n_trades = len(trades)
         win_rate = trades["profitable"].mean()
         total_pnl = trades["pnl"].sum()
-        avg_pnl  = trades["pnl"].mean()
+        avg_pnl = trades["pnl"].mean()
         weekly_ret = trades["pnl_pct"] / 100
         sharpe = (weekly_ret.mean() / weekly_ret.std()) * np.sqrt(52) if weekly_ret.std() > 0 else 0
         cum = trades["pnl"].cumsum()
         max_dd = (cum - cum.cummax()).min()
-
         k1, k2, k3, k4, k5 = st.columns(5)
-        k1.metric("Win Rate",       f"{win_rate:.1%}",   delta="vs 50% baseline")
-        k2.metric("Total P&L",      f"${total_pnl:,.2f}")
-        k3.metric("Avg P&L/Trade",  f"${avg_pnl:+.2f}")
-        k4.metric("Sharpe Ratio",   f"{sharpe:.2f}",     delta="Annualized")
-        k5.metric("Max Drawdown",   f"${max_dd:,.2f}")
-
-        st.divider()
-
-        # ── Charts ────────────────────────────────────────────────────────────
-        chart_path = os.path.join(OUTPUT_DIR, "backtest_results.png")
+        k1.metric("Win Rate", f"{win_rate:.1%}")
+        k2.metric("Total P&L", f"${total_pnl:,.2f}")
+        k3.metric("Avg P&L/Trade", f"${avg_pnl:+.2f}")
+        k4.metric("Sharpe Ratio", f"{sharpe:.2f}")
+        k5.metric("Max Drawdown", f"${max_dd:,.2f}")
+        chart_path = os.path.join(asset_output_dir(series), "backtest_results.png")
         if os.path.exists(chart_path):
             st.image(chart_path, use_container_width=True)
+        st.dataframe(trades, use_container_width=True, hide_index=True)
+        exit_cmp = os.path.join(asset_output_dir(series), "exit_comparison.csv")
+        st.markdown("### Hold-to-settlement vs model-driven exit")
+        if os.path.exists(exit_cmp):
+            st.dataframe(pd.read_csv(exit_cmp), use_container_width=True, hide_index=True)
         else:
-            st.info("Backtest chart not found. Run main.py to generate.")
+            st.info("Exit comparison not generated yet. Run `python -m exit_backtest` after training.")
 
-        st.divider()
-
-        # ── Trades table ─────────────────────────────────────────────────────
-        st.markdown("### All Trades")
-
-        display_cols = ["open_time", "ticker", "strike", "btc_price",
-                        "entry_price", "model_prob", "resolved_yes", "pnl", "pnl_pct", "profitable"]
-        display_cols = [c for c in display_cols if c in trades.columns]
-
-        fmt = {
-            "entry_price": "{:.3f}", "model_prob": "{:.3f}",
-            "pnl": "${:+.2f}", "pnl_pct": "{:+.1f}%",
-        }
-
-        def color_pnl(val):
-            try:
-                v = float(str(val).replace("$","").replace("+","").replace("%",""))
-                return "color: #00C48C" if v > 0 else "color: #E74C3C"
-            except: return ""
-
-        styled = (trades[display_cols]
-                  .rename(columns={"open_time":"Date","ticker":"Ticker","strike":"Strike",
-                                   "btc_price":"BTC Price","entry_price":"Entry",
-                                   "model_prob":"Model Conf","resolved_yes":"Resolved YES",
-                                   "pnl":"P&L","pnl_pct":"Return %","profitable":"Win"})
-                  .style
-                  .map(color_pnl, subset=["P&L","Return %"]))
-
-        st.dataframe(styled, use_container_width=True, hide_index=True)
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# TAB 3 — MODEL PERFORMANCE
-# ══════════════════════════════════════════════════════════════════════════════
 with tab3:
-    st.markdown("### Model Performance")
-
-    # ── 6 metric cards: AUC + Accuracy for all 3 models ──────────────────────
+    st.markdown(f"### {asset['name']} model performance")
     if artifacts_ok:
-        acc = {"lr": 0.663, "rf": 0.701, "xgb": 0.690}   # from last training run
-        c1, c2, c3, c4, c5, c6 = st.columns(6)
-        c1.metric("LR — AUC",       f"{artifacts['auc_lr']:.3f}")
-        c2.metric("LR — Accuracy",  f"{acc['lr']:.1%}")
-        c3.metric("RF — AUC",       f"{artifacts['auc_rf']:.3f}", delta="Best AUC")
-        c4.metric("RF — Accuracy",  f"{acc['rf']:.1%}",           delta="Best Acc")
-        c5.metric("XGB — AUC",      f"{artifacts['auc_xgb']:.3f}")
-        c6.metric("XGB — Accuracy", f"{acc['xgb']:.1%}")
-
-        st.divider()
-
-    # ── Full metrics chart (AUC, Accuracy + Precision/Recall/F1) ─────────────
-    comp_chart = os.path.join(OUTPUT_DIR, "model_comparison.png")
-    if os.path.exists(comp_chart):
-        st.image(comp_chart, use_container_width=True)
-    else:
-        st.info("Model comparison chart not found.")
-
-    st.divider()
-
-    # ── ROC curves + feature importance ──────────────────────────────────────
-    st.markdown("### ROC Curves & Feature Importance")
-    model_chart = os.path.join(OUTPUT_DIR, "model_results.png")
+        c1, c2, c3 = st.columns(3)
+        c1.metric("LR AUC", f"{artifacts['auc_lr']:.3f}")
+        c2.metric("RF AUC", f"{artifacts['auc_rf']:.3f}")
+        c3.metric("XGB AUC", f"{artifacts['auc_xgb']:.3f}")
+        st.caption(f"Features: {artifacts.get('n_features', len(artifacts['feature_cols']))}  ·  sample {artifacts.get('sample_size', '—')}")
+    model_chart = os.path.join(asset_output_dir(series), "model_results.png")
     if os.path.exists(model_chart):
         st.image(model_chart, use_container_width=True)
     else:
-        st.info("Model results chart not found. Run main.py to generate.")
-
-    if artifacts_ok:
-        st.divider()
-        st.markdown("### Feature Importance (Random Forest — Top 10)")
+        st.info("Model chart not found. Run main.py for this asset.")
+    if artifacts_ok and "imp_rf" in artifacts:
         imp = artifacts["imp_rf"].head(10).copy()
-        imp["importance"] = imp["importance"] / imp["importance"].max()
-        st.dataframe(
-            imp.rename(columns={"feature": "Feature", "importance": "Relative Importance"})
-               .style.format({"Relative Importance": "{:.3f}"}),
-            use_container_width=True, hide_index=True
-        )
+        st.dataframe(imp, use_container_width=True, hide_index=True)
 
-    st.divider()
-    st.markdown("""
-    <div class="info-card">
-      <b>No-Overfitting Evidence:</b> Trained on earliest 80% (Oct 2024 – Aug 2025),
-      tested on most recent 20% (Aug – Nov 2025). Train AUC ~0.77 vs Test AUC 0.755 —
-      gap of &lt;2pp. All three models independently achieve 66–70% accuracy, confirming
-      the signal is real and not memorized.
-    </div>
-    """, unsafe_allow_html=True)
+with tab4:
+    st.markdown("### Cross-asset comparison")
+    cmp_path = os.path.join(OUTPUT_DIR, "comparison.csv")
+    if not os.path.exists(cmp_path):
+        st.warning("No comparison.csv yet. Run `python main.py` to train every asset.")
+    else:
+        cmp = pd.read_csv(cmp_path)
+        show = cmp.copy()
+        if "win_rate" in show.columns:
+            show["win_rate"] = show["win_rate"].apply(lambda x: f"{x:.1%}" if pd.notna(x) else "—")
+        if "auc" in show.columns:
+            show["auc"] = show["auc"].apply(lambda x: f"{x:.3f}" if pd.notna(x) else "—")
+        st.dataframe(show, use_container_width=True, hide_index=True)
+        exit_all = os.path.join(OUTPUT_DIR, "exit_comparison.csv")
+        if os.path.exists(exit_all):
+            st.markdown("### Exit policy comparison")
+            st.dataframe(pd.read_csv(exit_all), use_container_width=True, hide_index=True)
+        thin = cmp[cmp.get("thin_sample") == True] if "thin_sample" in cmp.columns else pd.DataFrame()
+        if not thin.empty:
+            st.markdown(
+                "<div class='info-card'>Thin samples are flagged. FX and XRP results should be treated as inconclusive until more settled history is available.</div>",
+                unsafe_allow_html=True,
+            )
+        metrics_notes = []
+        for s in ASSET_ORDER:
+            mp = os.path.join(OUTPUT_DIR, "assets", s, "metrics.json")
+            if os.path.exists(mp):
+                with open(mp) as fh:
+                    metrics_notes.append(json.load(fh))
+        if metrics_notes:
+            with st.expander("Run notes"):
+                for row in metrics_notes:
+                    st.write(f"**{row.get('series')}**: {row.get('notes')}")

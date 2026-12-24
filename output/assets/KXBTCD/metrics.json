@@ -1,0 +1,27 @@
+{
+  "series": "KXBTCD",
+  "name": "Bitcoin",
+  "yahoo": "BTC-USD",
+  "sample_size": 764,
+  "train_size": 611,
+  "test_size": 153,
+  "auc_lr": 0.65,
+  "auc_rf": 0.8314814814814815,
+  "auc_xgb": 0.8462962962962962,
+  "auc": 0.8462962962962962,
+  "trades": 27,
+  "win_rate": 0.8888888888888888,
+  "total_pnl": 1007.0,
+  "sharpe": 7.638881334571663,
+  "max_dd": -59.5,
+  "source": "kalshi_api",
+  "horizon": "daily",
+  "n_features": 23,
+  "status": "ok",
+  "notes": [
+    "source=kalshi_api",
+    "horizon=daily",
+    "Local Parquet dump not used; public Kalshi API fallback"
+  ],
+  "thin_sample": false
+}

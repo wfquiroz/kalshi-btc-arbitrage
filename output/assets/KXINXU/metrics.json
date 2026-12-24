@@ -1,0 +1,27 @@
+{
+  "series": "KXINXU",
+  "name": "S&P 500",
+  "yahoo": "^GSPC",
+  "sample_size": 601,
+  "train_size": 480,
+  "test_size": 121,
+  "auc_lr": 0.7386621315192744,
+  "auc_rf": 0.7205215419501132,
+  "auc_xgb": 0.7837301587301587,
+  "auc": 0.7837301587301587,
+  "trades": 8,
+  "win_rate": 1.0,
+  "total_pnl": 413.5,
+  "sharpe": 81.90285137907239,
+  "max_dd": 0.0,
+  "source": "kalshi_api",
+  "horizon": "daily",
+  "n_features": 23,
+  "status": "ok",
+  "notes": [
+    "source=kalshi_api",
+    "horizon=daily",
+    "Local Parquet dump not used; public Kalshi API fallback"
+  ],
+  "thin_sample": true
+}

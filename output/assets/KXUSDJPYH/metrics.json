@@ -1,0 +1,16 @@
+{
+  "series": "KXUSDJPYH",
+  "name": "USD/JPY",
+  "yahoo": "JPY=X",
+  "sample_size": 11,
+  "status": "thin",
+  "notes": [
+    "source=kalshi_api",
+    "horizon=fx",
+    "Local Parquet dump not used; public Kalshi API fallback",
+    "Thin feature sample: 11 rows",
+    "Too few rows to train a temporal split"
+  ],
+  "source": "kalshi_api",
+  "horizon": "fx"
+}

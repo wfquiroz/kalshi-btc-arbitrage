@@ -1,0 +1,8 @@
+ticker,buy_yes,entry_price,hold_pnl,path_bars,has_intraday_path,exit_type,exit_reason,exit_price,pnl,pnl_pct,profitable,hold_hours,policy
+KXNASDAQ100U-26DEC24H1100-T27769.99,1,0.51,49.0,18,True,resolution,hold_to_settlement,0.605,49.0,49.0,1,19.0,hold
+KXNASDAQ100U-26DEC24H1100-T27739.99,1,0.51,49.0,18,True,resolution,hold_to_settlement,0.605,49.0,49.0,1,19.0,hold
+KXNASDAQ100U-26DEC24H1100-T27749.99,1,0.51,49.0,18,True,resolution,hold_to_settlement,0.68,49.0,49.0,1,19.0,hold
+KXNASDAQ100U-26DEC24H1000-T27839.99,1,0.5,50.0,17,True,resolution,hold_to_settlement,0.965,50.0,50.0,1,18.0,hold
+KXNASDAQ100U-26DEC24H1000-T27799.99,1,0.51,49.0,17,True,resolution,hold_to_settlement,0.98,49.0,49.0,1,18.0,hold
+KXNASDAQ100U-26DEC24H1000-T27679.99,1,0.51,49.0,17,True,resolution,hold_to_settlement,0.98,49.0,49.0,1,18.0,hold
+KXNASDAQ100U-26DEC24H1000-T27659.99,1,0.51,49.0,17,True,resolution,hold_to_settlement,0.985,49.0,49.0,1,18.0,hold

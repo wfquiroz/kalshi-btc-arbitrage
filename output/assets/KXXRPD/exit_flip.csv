@@ -1,0 +1,10 @@
+ticker,buy_yes,entry_price,hold_pnl,path_bars,has_intraday_path,exit_type,exit_reason,exit_price,pnl,pnl_pct,profitable,hold_hours,policy,p_win,net_bid,spread,fee_per_contract
+KXXRPD-26DEC0917-T0.8399,0,0.47,53.0,25,True,early,flip,0.87,40.0,40.0,1,17.0,flip,0.4812113209096833,0.87,0.04999999999999993,0.01
+KXXRPD-26DEC0917-T0.8599,0,0.495,50.5,25,True,resolution,held_to_settlement,0.985,50.5,50.5,1,25.0,flip,,,,
+KXXRPD-26DEC1017-T0.7999,1,0.595,-59.5,24,True,early,flip,0.5599999999999999,-3.500000000000003,-3.500000000000003,0,4.0,flip,0.43743738218782346,0.5599999999999999,0.040000000000000036,0.02
+KXXRPD-26DEC1217-T0.8199,0,0.495,50.5,24,True,resolution,held_to_settlement,0.99,50.5,50.5,1,25.0,flip,,,,
+KXXRPD-26DEC1317-T0.7399,1,0.5,50.0,25,True,resolution,held_to_settlement,0.99,50.0,50.0,1,25.0,flip,,,,
+KXXRPD-26DEC1517-T0.7999,0,0.48,52.0,24,True,resolution,held_to_settlement,0.99,52.0,52.0,1,25.0,flip,,,,
+KXXRPD-26DEC1517-T0.7799,0,0.41000000000000003,59.0,25,True,resolution,held_to_settlement,0.985,59.0,59.0,1,25.0,flip,,,,
+KXXRPD-26DEC1617-T0.7799,0,0.44000000000000006,55.99999999999999,23,True,resolution,held_to_settlement,0.99,55.99999999999999,55.99999999999999,1,25.0,flip,,,,
+KXXRPD-26DEC2117-T0.7799,0,0.43500000000000005,56.49999999999999,25,True,early,flip,0.71,27.499999999999993,27.499999999999993,1,7.0,flip,0.46937422819364727,0.71,0.030000000000000027,0.02

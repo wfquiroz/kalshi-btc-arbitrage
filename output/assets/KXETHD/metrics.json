@@ -1,0 +1,27 @@
+{
+  "series": "KXETHD",
+  "name": "Ethereum",
+  "yahoo": "ETH-USD",
+  "sample_size": 345,
+  "train_size": 276,
+  "test_size": 69,
+  "auc_lr": 0.9005847953216374,
+  "auc_rf": 0.8391812865497076,
+  "auc_xgb": 0.8289473684210527,
+  "auc": 0.8289473684210527,
+  "trades": 18,
+  "win_rate": 0.9444444444444444,
+  "total_pnl": 754.5,
+  "sharpe": 12.888897661032757,
+  "max_dd": -51.0,
+  "source": "kalshi_api",
+  "horizon": "daily",
+  "n_features": 23,
+  "status": "ok",
+  "notes": [
+    "source=kalshi_api",
+    "horizon=daily",
+    "Local Parquet dump not used; public Kalshi API fallback"
+  ],
+  "thin_sample": true
+}

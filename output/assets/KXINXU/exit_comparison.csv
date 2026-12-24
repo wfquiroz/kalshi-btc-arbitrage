@@ -1,0 +1,6 @@
+trades,win_rate,total_pnl,avg_pnl,sharpe,max_dd,avg_hold_hours,position_size,early_exits,paths_available,series,policy
+8,1.0,413.5,51.6875,81.90285137907239,0.0,19.5,100.0,0,8,KXINXU,hold
+8,1.0,234.5,29.3125,17.193612395085513,0.0,3.125,100.0,8,8,KXINXU,ev
+8,1.0,359.5,44.9375,19.36207725275915,0.0,17.875,100.0,1,8,KXINXU,flip
+8,1.0,359.5,44.9375,19.36207725275915,0.0,17.875,100.0,1,8,KXINXU,profit_lock
+8,1.0,234.5,29.3125,17.193612395085513,0.0,3.125,100.0,8,8,KXINXU,combined
