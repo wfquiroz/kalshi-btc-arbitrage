@@ -1,0 +1,10 @@
+# Minimal pins that unpickle output/model_artifacts.joblib cleanly.
+# Artifacts were saved with scikit-learn 1.7.2; the fitted models expect 24 columns.
+scikit-learn==1.7.2
+xgboost==3.0.5
+numpy==2.2.6
+joblib==1.5.3
+pandas==2.2.3
+scipy==1.15.3
+requests==2.32.5
+yfinance==0.2.66
