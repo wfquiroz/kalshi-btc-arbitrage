@@ -1,0 +1,65 @@
+name: Kalshi signal watcher
+
+on:
+  schedule:
+    # 8:00 AM–6:55 PM COT (UTC-5)
+    - cron: "*/5 13-23 * * *"
+    # 7:00 PM–9:55 PM COT (UTC-5)
+    - cron: "*/5 0-2 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Scan and print signals without POSTing the webhook
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kalshi-signal-watcher
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-watcher.txt
+
+      - name: Restore watcher state
+        uses: actions/cache/restore@v4
+        with:
+          path: .watcher_state.json
+          key: watcher-state-${{ github.run_id }}
+          restore-keys: |
+            watcher-state-
+
+      - name: Install watcher dependencies
+        run: pip install -r requirements-watcher.txt
+
+      - name: Run read-only Kalshi watcher
+        env:
+          WEBHOOK_SIGNING_SECRET: ${{ secrets.WEBHOOK_SIGNING_SECRET }}
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+        run: |
+          args=(--state-file .watcher_state.json)
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python scripts/kalshi_watcher.py "${args[@]}"
+
+      - name: Save watcher state
+        if: always() && hashFiles('.watcher_state.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .watcher_state.json
+          key: watcher-state-${{ github.run_id }}
