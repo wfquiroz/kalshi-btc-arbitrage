@@ -40,6 +40,12 @@ def build_features(markets: pd.DataFrame, spot: pd.DataFrame) -> tuple:
         index=df.index,
     )
     df = pd.concat([df, joined], axis=1)
+    # Index hourly history is session-only, so long windows can be NaN.
+    for col, default in (
+        ("ret_1d", 0.0), ("ret_3d", 0.0), ("ret_7d", 0.0),
+        ("vol_1d", 0.01), ("vol_7d", 0.01), ("rsi", 50.0),
+    ):
+        df[col] = df[col].fillna(default)
 
     hours = (df["close_time_utc"] - df["open_time_utc"]).dt.total_seconds() / 3600.0
     df["horizon_hours"] = hours.clip(lower=1.0)

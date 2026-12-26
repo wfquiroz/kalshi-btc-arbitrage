@@ -19,11 +19,49 @@ USER_AGENT = "kalshi-btc-arbitrage/1.1"
 
 def parquet_root(path: str | None = None) -> str | None:
     root = path or os.environ.get("KALSHI_DATA_DIR") or DEFAULT_PARQUET
+    if not root:
+        return None
+    root = os.path.expanduser(root)
     markets = os.path.join(root, "markets")
     trades = os.path.join(root, "trades")
     if os.path.isdir(markets) and os.path.isdir(trades):
         return root
     return None
+
+
+def _parquet_files(folder: str) -> list[str]:
+    if not os.path.isdir(folder):
+        return []
+    return sorted(
+        os.path.join(folder, name)
+        for name in os.listdir(folder)
+        if name.endswith(".parquet")
+    )
+
+
+def _schema_columns(path: str) -> list[str]:
+    import pyarrow.parquet as pq
+    return list(pq.ParquetFile(path).schema.names)
+
+
+def _pick_column(columns: list[str], candidates: list[str]) -> str | None:
+    lower = {c.lower(): c for c in columns}
+    for cand in candidates:
+        if cand.lower() in lower:
+            return lower[cand.lower()]
+    return None
+
+
+def _sql_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _yes_prob_from_price(series: pd.Series) -> pd.Series:
+    vals = pd.to_numeric(series, errors="coerce")
+    # Kalshi dumps store either cents (1-99) or dollar probabilities (0-1).
+    if vals.dropna().gt(1.0).any():
+        return vals / 100.0
+    return vals
 
 
 def _ensure_cache():
@@ -127,76 +165,173 @@ def _keep_duration(kind: str, hours: float, horizon: str) -> bool:
     return True
 
 
-def load_parquet_dataset(series: str, data_dir: str | None = None) -> pd.DataFrame:
+# Felipe's Mac archive schema is the primary path. Dynamic fallbacks remain.
+MAC_MARKET_COLUMNS = [
+    "ticker", "event_ticker", "market_type", "title", "yes_sub_title", "no_sub_title",
+    "status", "yes_bid", "yes_ask", "no_bid", "no_ask", "last_price", "volume",
+    "volume_24h", "open_interest", "result", "created_time", "open_time", "close_time",
+    "_fetched_at",
+]
+MAC_TRADE_COLUMNS = [
+    "trade_id", "ticker", "count", "yes_price", "no_price", "taker_side",
+    "created_time", "_fetched_at",
+]
+
+
+def _strike_from_ticker(ticker: str) -> float:
+    text = str(ticker)
+    if "-T" not in text:
+        return np.nan
+    try:
+        return float(text.rsplit("-T", 1)[1])
+    except ValueError:
+        return np.nan
+
+
+def _read_market_file(path: str, series: str) -> pd.DataFrame:
     import duckdb
 
+    cols = _schema_columns(path)
+    ticker_col = _pick_column(cols, ["ticker", "market_ticker", "ticker_name"])
+    if not ticker_col:
+        return pd.DataFrame()
+    result_col = _pick_column(cols, ["result", "market_result", "settlement_result"])
+    open_col = _pick_column(cols, ["open_time", "open_ts", "created_time"])
+    close_col = _pick_column(cols, ["close_time", "close_ts", "expiration_time", "settlement_time"])
+    volume_col = _pick_column(cols, ["volume", "volume_fp", "dollar_volume"])
+    series_col = _pick_column(cols, ["series_ticker", "series"])
+    event_col = _pick_column(cols, ["event_ticker", "event"])
+    last_col = _pick_column(cols, ["last_price", "last_price_dollars"])
+    bid_col = _pick_column(cols, ["yes_bid", "yes_bid_dollars"])
+    ask_col = _pick_column(cols, ["yes_ask", "yes_ask_dollars"])
+
+    select = [f"{_sql_ident(ticker_col)} AS ticker"]
+    select.append(f"{_sql_ident(result_col)} AS result" if result_col else "NULL AS result")
+    select.append(f"{_sql_ident(open_col)} AS open_time" if open_col else "NULL AS open_time")
+    select.append(f"{_sql_ident(close_col)} AS close_time" if close_col else "NULL AS close_time")
+    select.append(f"{_sql_ident(volume_col)} AS volume" if volume_col else "NULL AS volume")
+    select.append(f"{_sql_ident(series_col)} AS series_ticker" if series_col else "NULL AS series_ticker")
+    select.append(f"{_sql_ident(event_col)} AS event_ticker" if event_col else "NULL AS event_ticker")
+    select.append(f"{_sql_ident(last_col)} AS last_price" if last_col else "NULL AS last_price")
+    select.append(f"{_sql_ident(bid_col)} AS yes_bid" if bid_col else "NULL AS yes_bid")
+    select.append(f"{_sql_ident(ask_col)} AS yes_ask" if ask_col else "NULL AS yes_ask")
+
+    where = [f"CAST({_sql_ident(ticker_col)} AS VARCHAR) LIKE '{series}-%'"]
+    con = duckdb.connect()
+    df = con.execute(
+        f"SELECT {', '.join(select)} FROM read_parquet('{path}') WHERE {' AND '.join(where)}"
+    ).df()
+    return df
+
+
+def _read_trade_file(path: str, series: str, tickers: set[str]) -> pd.DataFrame:
+    import duckdb
+
+    cols = _schema_columns(path)
+    ticker_col = _pick_column(cols, ["ticker", "market_ticker", "ticker_name"])
+    if not ticker_col:
+        return pd.DataFrame()
+    price_col = _pick_column(cols, ["yes_price", "yes_price_dollars", "price"])
+    time_col = _pick_column(cols, ["created_time", "ts", "timestamp", "trade_time", "time"])
+    count_col = _pick_column(cols, ["count", "count_fp", "size", "quantity"])
+    if not price_col or not time_col:
+        return pd.DataFrame()
+
+    select = [
+        f"{_sql_ident(ticker_col)} AS ticker",
+        f"{_sql_ident(price_col)} AS yes_price",
+        f"{_sql_ident(time_col)} AS created_time",
+    ]
+    if count_col:
+        select.append(f"{_sql_ident(count_col)} AS count")
+    con = duckdb.connect()
+    df = con.execute(
+        f"""
+        SELECT {', '.join(select)}
+        FROM read_parquet('{path}')
+        WHERE CAST({_sql_ident(ticker_col)} AS VARCHAR) LIKE '{series}-%'
+        """
+    ).df()
+    if df.empty:
+        return df
+    if tickers:
+        df = df[df["ticker"].isin(tickers)]
+    return df
+
+
+def load_parquet_dataset(series: str, data_dir: str | None = None) -> pd.DataFrame:
     asset = get_asset(series)
     root = parquet_root(data_dir)
     if not root:
         raise FileNotFoundError("Kalshi Parquet dump not found")
 
-    markets_glob = os.path.join(root, "markets", "*.parquet")
-    trades_glob = os.path.join(root, "trades", "*.parquet")
-    like = asset["parquet_like"]
-    con = duckdb.connect()
-    markets = con.execute(
-        f"""
-        SELECT
-            ticker,
-            result,
-            open_time,
-            close_time,
-            volume,
-            CAST(REGEXP_EXTRACT(ticker, '-T([0-9.]+)$', 1) AS DOUBLE) AS strike
-        FROM read_parquet('{markets_glob}')
-        WHERE ticker LIKE '{like}'
-          AND ticker LIKE '%-T%'
-          AND ticker NOT LIKE '%-B%'
-          AND result IN ('yes', 'no')
-          AND volume >= 100
-        ORDER BY open_time ASC
-        """
-    ).df()
+    market_frames = []
+    for path in _parquet_files(os.path.join(root, "markets")):
+        chunk = _read_market_file(path, series)
+        if not chunk.empty:
+            market_frames.append(chunk)
+    if not market_frames:
+        return pd.DataFrame()
+
+    markets = pd.concat(market_frames, ignore_index=True)
+    markets["ticker"] = markets["ticker"].astype(str)
+    markets = markets.drop_duplicates("ticker", keep="last")
+    markets = markets[markets["ticker"].str.contains("-T", regex=False)]
+    markets = markets[~markets["ticker"].str.contains("-B", regex=False)]
+    markets["result"] = markets["result"].astype(str).str.lower()
+    markets = markets[markets["result"].isin(["yes", "no"])]
+    markets["volume"] = pd.to_numeric(markets["volume"], errors="coerce").fillna(0.0)
+    markets = markets[markets["volume"] >= 100]
+    # Mac archive has no floor_strike; parse -T<strike> from the ticker.
+    markets["strike"] = markets["ticker"].map(_strike_from_ticker)
     if markets.empty:
         return markets
 
     markets["duration_h"] = [
         _duration_hours(o, c) for o, c in zip(markets["open_time"], markets["close_time"])
     ]
-    horizon = "daily" if asset["kind"] == "crypto" else "any"
-    mask = markets["duration_h"].apply(lambda h: _keep_duration(asset["kind"], h, horizon if asset["kind"] != "crypto" else "daily"))
-    daily = markets[mask].copy()
-    if asset["kind"] == "crypto" and len(daily) < 80:
-        hourly_mask = markets["duration_h"].apply(lambda h: _keep_duration("crypto", h, "hourly"))
-        markets = markets[hourly_mask | mask].copy()
-        markets["horizon"] = np.where(markets["duration_h"] <= 1.25, "hourly", "daily")
+    if asset["kind"] == "crypto":
+        daily_mask = markets["duration_h"].apply(lambda h: _keep_duration("crypto", h, "daily"))
+        daily = markets[daily_mask].copy()
+        if len(daily) < 80:
+            hourly_mask = markets["duration_h"].apply(lambda h: _keep_duration("crypto", h, "hourly"))
+            markets = markets[hourly_mask | daily_mask].copy()
+            markets["horizon"] = np.where(markets["duration_h"] <= 1.25, "hourly", "daily")
+        else:
+            markets = daily
+            markets["horizon"] = "daily"
     else:
-        markets = daily
-        markets["horizon"] = "daily" if asset["kind"] != "fx" else "fx"
+        markets = markets[markets["duration_h"].apply(lambda h: _keep_duration(asset["kind"], h, "any"))].copy()
+        markets["horizon"] = "daily" if asset["kind"] == "index" else "fx"
 
-    tickers = markets["ticker"].dropna().tolist()
+    tickers = set(markets["ticker"].dropna().tolist())
     if not tickers:
         return markets.iloc[0:0]
 
-    con.register("tickers", pd.DataFrame({"ticker": tickers}))
-    trades = con.execute(
-        f"""
-        SELECT
-            t.ticker,
-            t.yes_price,
-            t.created_time,
-            ROW_NUMBER() OVER (PARTITION BY t.ticker ORDER BY t.created_time ASC)  AS rn_first,
-            ROW_NUMBER() OVER (PARTITION BY t.ticker ORDER BY t.created_time DESC) AS rn_last
-        FROM read_parquet('{trades_glob}') t
-        INNER JOIN tickers k ON t.ticker = k.ticker
-        """
-    ).df()
+    trade_frames = []
+    trade_files = _parquet_files(os.path.join(root, "trades"))
+    print(f"Scanning {len(trade_files):,} trade files for {series} by ticker prefix")
+    for path in trade_files:
+        chunk = _read_trade_file(path, series, tickers)
+        if not chunk.empty:
+            trade_frames.append(chunk)
+    if not trade_frames:
+        print(f"No Parquet trades matched {series}")
+        return markets.iloc[0:0]
+
+    trades = pd.concat(trade_frames, ignore_index=True)
+    del trade_frames
     trades["created_time"] = pd.to_datetime(trades["created_time"], utc=True)
-    trades["yes_prob"] = trades["yes_price"] / 100.0
-    entry = (trades[trades["rn_first"] <= 3].groupby("ticker")["yes_prob"].mean().rename("entry_prob"))
-    exitp = (trades[trades["rn_last"] <= 3].groupby("ticker")["yes_prob"].mean().rename("exit_prob"))
+    trades["yes_prob"] = _yes_prob_from_price(trades["yes_price"])
+    trades = trades.dropna(subset=["yes_prob", "created_time"])
+    trades = trades.sort_values(["ticker", "created_time"])
+    trades["rn_first"] = trades.groupby("ticker").cumcount() + 1
+    trades["rn_last"] = trades.groupby("ticker").cumcount(ascending=False) + 1
+    entry = trades[trades["rn_first"] <= 3].groupby("ticker")["yes_prob"].mean().rename("entry_prob")
+    exitp = trades[trades["rn_last"] <= 3].groupby("ticker")["yes_prob"].mean().rename("exit_prob")
     df = (markets.merge(entry.reset_index(), on="ticker", how="inner")
                  .merge(exitp.reset_index(), on="ticker", how="inner"))
+    print(f"Parquet {series}: {len(df):,} markets with entry/exit trades")
     return _finalize_markets(df, source="parquet")
 
 
@@ -418,17 +553,46 @@ def load_api_dataset(series: str, max_price_fetches: int = 2500) -> pd.DataFrame
     return _finalize_markets(priced, source="kalshi_api")
 
 
-def load_dataset(series: str = "KXBTCD", data_dir: str | None = None) -> pd.DataFrame:
+def load_dataset(
+    series: str = "KXBTCD",
+    data_dir: str | None = None,
+    combine_api: bool = True,
+) -> pd.DataFrame:
+    frames = []
     root = parquet_root(data_dir)
     if root:
         print(f"Loading {series} from Parquet at {root}")
-        df = load_parquet_dataset(series, root)
-        if df is not None and not df.empty:
-            return df
-        print(f"Parquet returned no rows for {series}; falling back to Kalshi API")
+        try:
+            pq = load_parquet_dataset(series, root)
+            if pq is not None and not pq.empty:
+                frames.append(pq)
+            else:
+                print(f"Parquet returned no rows for {series}")
+        except Exception as exc:
+            print(f"Parquet load failed for {series}: {exc}")
     else:
-        print(f"No local Parquet dump; loading {series} from Kalshi public API")
-    return load_api_dataset(series)
+        print(f"No local Parquet dump for {series}")
+
+    if combine_api:
+        print(f"Loading recent Kalshi API markets for {series}")
+        try:
+            api = load_api_dataset(series)
+            if api is not None and not api.empty:
+                frames.append(api)
+        except Exception as exc:
+            print(f"Kalshi API load failed for {series}: {exc}")
+
+    if not frames:
+        return pd.DataFrame()
+
+    df = pd.concat(frames, ignore_index=True)
+    # Keep the later source on ticker collisions so recent API rows win.
+    df = df.drop_duplicates("ticker", keep="last")
+    df = df.sort_values("open_time").reset_index(drop=True)
+    sources = sorted({str(s) for s in df.get("source", pd.Series(dtype=str)).dropna().unique()})
+    df["source"] = "+".join(sources) if sources else "unknown"
+    print(f"Combined {series}: {len(df):,} markets from {df['source'].iloc[0]}")
+    return df
 
 
 def load_btc_dataset() -> pd.DataFrame:

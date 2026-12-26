@@ -11,8 +11,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
 
 from assets import ASSET_ORDER, DEFAULT_ASSET, get_asset
 from backtest import plot_backtest, run_backtest, summarize_trades
+import exit_backtest
 from exit_backtest import compare_exits_for_asset
 from data_loader import load_dataset, load_hourly_prices, parquet_root
+from validation import run_walk_forward
 from features import build_features, get_X_y
 from models import (
     plot_model_results,
@@ -33,18 +35,19 @@ def _asset_dir(series: str) -> str:
     return path
 
 
-def run_asset(series: str, data_dir: str | None = None) -> dict:
+def run_asset(series: str, data_dir: str | None = None, combine_api: bool = True) -> dict:
     asset = get_asset(series)
     out_dir = _asset_dir(series)
     notes = []
     print(f"\n======== {series}  {asset['name']} ========")
 
-    markets = load_dataset(series, data_dir=data_dir)
+    markets = load_dataset(series, data_dir=data_dir, combine_api=combine_api)
     if markets is None or markets.empty:
         notes.append("No settled markets after filters")
         metrics = {
             "series": series, "name": asset["name"], "yahoo": asset["yahoo"],
             "sample_size": 0, "status": "failed", "notes": notes,
+            "verdict": "NOT VALIDATED / DO NOT TRADE",
         }
         with open(os.path.join(out_dir, "metrics.json"), "w") as fh:
             json.dump(metrics, fh, indent=2)
@@ -80,6 +83,8 @@ def run_asset(series: str, data_dir: str | None = None) -> dict:
             "series": series, "name": asset["name"], "yahoo": asset["yahoo"],
             "sample_size": int(len(df)), "status": "thin", "notes": notes,
             "source": source, "horizon": horizon,
+            "verdict": "NOT VALIDATED / DO NOT TRADE",
+            "thin_sample": True,
         }
         with open(os.path.join(out_dir, "metrics.json"), "w") as fh:
             json.dump(metrics, fh, indent=2)
@@ -153,6 +158,9 @@ def run_asset(series: str, data_dir: str | None = None) -> dict:
     }
     joblib.dump(artifacts, os.path.join(out_dir, "model_artifacts.joblib"))
 
+    validation = run_walk_forward(df, feature_cols, out_dir, series)
+    notes.append(f"verdict={validation['verdict']}")
+
     metrics = {
         "series": series,
         "name": asset["name"],
@@ -174,7 +182,20 @@ def run_asset(series: str, data_dir: str | None = None) -> dict:
         "n_features": len(feature_cols),
         "status": "ok" if stats["trades"] else "no_trades",
         "notes": notes,
-        "thin_sample": bool(len(df) < 200 or stats["trades"] < 20),
+        "thin_sample": bool(len(df) < 200 or stats["trades"] < 20 or validation.get("thin_sample")),
+        "wf_folds": validation.get("n_folds"),
+        "wf_auc": validation.get("auc"),
+        "brier": validation.get("brier"),
+        "naive_brier": validation.get("naive_brier"),
+        "ece": validation.get("ece"),
+        "oos_trades": validation.get("oos_trades"),
+        "oos_win_rate": validation.get("oos_win_rate"),
+        "oos_pnl": validation.get("oos_pnl"),
+        "win_rate_ci_low": (validation.get("win_rate_ci") or [None, None])[0],
+        "win_rate_ci_high": (validation.get("win_rate_ci") or [None, None])[1],
+        "pnl_ci_low": (validation.get("pnl_ci") or [None, None])[0],
+        "pnl_ci_high": (validation.get("pnl_ci") or [None, None])[1],
+        "verdict": validation.get("verdict"),
     }
     with open(os.path.join(out_dir, "metrics.json"), "w") as fh:
         json.dump(metrics, fh, indent=2)
@@ -206,7 +227,9 @@ def write_comparison(rows: list[dict]) -> pd.DataFrame:
     table = pd.DataFrame(rows)
     cols = ["series", "name", "sample_size", "auc", "auc_rf", "auc_xgb",
             "trades", "win_rate", "total_pnl", "sharpe", "max_dd",
-            "source", "horizon", "status", "thin_sample"]
+            "wf_auc", "brier", "ece", "oos_trades", "oos_pnl",
+            "win_rate_ci_low", "win_rate_ci_high", "pnl_ci_low", "pnl_ci_high",
+            "verdict", "source", "horizon", "status", "thin_sample"]
     for col in cols:
         if col not in table.columns:
             table[col] = pd.NA
@@ -224,19 +247,33 @@ def main():
     parser.add_argument("--asset", action="append", dest="assets",
                         help="Series ticker; repeatable. Default: all assets")
     parser.add_argument("--data-dir", default=None, help="Optional Kalshi Parquet root")
+    parser.add_argument("--parquet-dir", default=None, help="Kalshi Parquet root with markets/ and trades/")
+    parser.add_argument("--parquet-only", action="store_true",
+                        help="Use Parquet only; do not combine with the live Kalshi API")
+    parser.add_argument("--output-dir", default=None, help="Optional output directory")
     args = parser.parse_args()
 
+    global OUTPUT_DIR
+    if args.output_dir:
+        OUTPUT_DIR = os.path.abspath(args.output_dir)
+    exit_backtest.OUTPUT_DIR = OUTPUT_DIR
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     series_list = args.assets or ASSET_ORDER
-    if parquet_root(args.data_dir):
-        print(f"Parquet dump found at {parquet_root(args.data_dir)}")
+    data_dir = args.parquet_dir or args.data_dir
+    combine_api = not args.parquet_only
+    if parquet_root(data_dir):
+        print(f"Parquet dump found at {parquet_root(data_dir)}")
+        if combine_api:
+            print("Combining Parquet history with recent Kalshi API markets")
+        else:
+            print("Parquet-only mode: skipping live Kalshi API")
     else:
         print("Parquet dump not found; using Kalshi public API + Yahoo Finance")
 
     rows = []
     for series in series_list:
         try:
-            rows.append(run_asset(series, data_dir=args.data_dir))
+            rows.append(run_asset(series, data_dir=data_dir, combine_api=combine_api))
         except Exception as exc:
             print(f"{series} failed: {exc}")
             rows.append({
@@ -247,7 +284,7 @@ def main():
                 "notes": [str(exc)],
             })
     write_comparison(rows)
-    print("Done. Output saved to output/")
+    print(f"Done. Output saved to {OUTPUT_DIR}/")
 
 
 if __name__ == "__main__":

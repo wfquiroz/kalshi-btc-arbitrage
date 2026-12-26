@@ -463,6 +463,37 @@ with tab3:
         imp = artifacts["imp_rf"].head(10).copy()
         st.dataframe(imp, use_container_width=True, hide_index=True)
 
+    st.markdown("### Walk-forward validation")
+    val_path = os.path.join(asset_output_dir(series), "validation.json")
+    if os.path.exists(val_path):
+        with open(val_path) as fh:
+            val = json.load(fh)
+        v1, v2, v3, v4 = st.columns(4)
+        v1.metric("Verdict", val.get("verdict", "—"))
+        v2.metric("Walk-forward AUC", f"{val['auc']:.3f}" if val.get("auc") is not None else "—")
+        v3.metric("Brier", f"{val['brier']:.3f}" if val.get("brier") is not None else "—")
+        v4.metric("ECE", f"{val['ece']:.3f}" if val.get("ece") is not None else "—")
+        ci_w = val.get("win_rate_ci") or [None, None]
+        ci_p = val.get("pnl_ci") or [None, None]
+        st.caption(
+            f"OOS trades {val.get('oos_trades', '—')}  ·  "
+            f"win-rate 95% CI [{ci_w[0]}, {ci_w[1]}]  ·  "
+            f"mean P&L 95% CI [{ci_p[0]}, {ci_p[1]}]"
+        )
+        rel = os.path.join(asset_output_dir(series), "reliability.png")
+        if os.path.exists(rel):
+            st.image(rel, use_container_width=True)
+        wf = os.path.join(asset_output_dir(series), "walkforward.csv")
+        if os.path.exists(wf):
+            st.dataframe(pd.read_csv(wf), use_container_width=True, hide_index=True)
+        criteria = val.get("criteria") or {}
+        if criteria:
+            st.markdown("**Verdict criteria**")
+            for name, text in criteria.items():
+                st.write(f"- **{name}**: {text}")
+    else:
+        st.info("No validation.json yet. Run `python main.py` to generate walk-forward metrics.")
+
 with tab4:
     st.markdown("### Cross-asset comparison")
     cmp_path = os.path.join(OUTPUT_DIR, "comparison.csv")
@@ -475,7 +506,15 @@ with tab4:
             show["win_rate"] = show["win_rate"].apply(lambda x: f"{x:.1%}" if pd.notna(x) else "—")
         if "auc" in show.columns:
             show["auc"] = show["auc"].apply(lambda x: f"{x:.3f}" if pd.notna(x) else "—")
+        if "wf_auc" in show.columns:
+            show["wf_auc"] = show["wf_auc"].apply(lambda x: f"{x:.3f}" if pd.notna(x) else "—")
+        if "brier" in show.columns:
+            show["brier"] = show["brier"].apply(lambda x: f"{x:.3f}" if pd.notna(x) else "—")
         st.dataframe(show, use_container_width=True, hide_index=True)
+        if "verdict" in cmp.columns:
+            st.markdown("### Validation verdicts")
+            st.dataframe(cmp[["series", "name", "sample_size", "verdict", "wf_auc", "brier", "oos_trades", "oos_pnl"]],
+                         use_container_width=True, hide_index=True)
         exit_all = os.path.join(OUTPUT_DIR, "exit_comparison.csv")
         if os.path.exists(exit_all):
             st.markdown("### Exit policy comparison")
